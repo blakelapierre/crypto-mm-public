@@ -1359,6 +1359,42 @@ function restoreClosedRealized(state) {
     console.log('PNL restore closed realized $' + restored.toFixed(4));
   } catch (e) { console.warn('PNL restore closed realized failed', e && e.message); }
 }
+
+// Recompute realized mark P&L for symbols that are flat now. A full exit whose
+// balance went to zero before the fill was recorded lost that realized amount.
+function repairClosedRealized(state) {
+  if (state.closedRealizedRepaired) return;
+  try {
+    const rows = fs.readFileSync(fillPath, 'utf8').split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+    const E = {};
+    for (const f of rows) {
+      const sym = String(f.symbol || '').toUpperCase();
+      if (!sym) continue;
+      const e = E[sym] || (E[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, realizedMark: 0, legacy: false });
+      if (String(f.side).toLowerCase() === 'sell' && Number(f.size) > e.longQty + 1e-9) e.legacy = true;
+      Object.assign(e, applyEntry(e, f));
+    }
+    state.entry = state.entry || {};
+    let delta = 0;
+    let n = 0;
+    for (const [sym, e] of Object.entries(E)) {
+      if (e.legacy) continue;
+      const flat = !(e.longQty > 1e-10) && !(e.shortQty > 1e-10);
+      if (!flat) continue;
+      const cur = state.entry[sym];
+      if (cur && (Number(cur.longQty) > 1e-10 || Number(cur.shortQty) > 1e-10)) continue;
+      const have = Number(cur && cur.realizedMark) || 0;
+      const want = Number(e.realizedMark) || 0;
+      if (Math.abs(want - have) < 1e-9) continue;
+      state.entry[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, basis: 'fill', at: Date.now(), realizedMark: want, closed: true };
+      delta += want - have;
+      n += 1;
+    }
+    state.closedRealizedRepaired = true;
+    console.log('PNL repair closed realized $' + delta.toFixed(4) + ' n=' + n);
+  } catch (e) { console.warn('PNL repair closed realized failed', e && e.message); }
+}
 function clearFlatEntry(state, positions) {
   if (!state.entry) return;
   for (const sym of Object.keys(state.entry)) {
@@ -3586,11 +3622,15 @@ async function main() {
       const fillsBefore = Number(state.fillCount) || 0;
       const feesBefore = Number(state.fees) || 0;
       restoreClosedRealized(state);
-      clearFlatEntry(state, book.positions);
+      repairClosedRealized(state);
       const seedMids = {};
       for (const [sym, p] of Object.entries(book.positions || {})) if (p.mid > 0) seedMids[sym] = p.mid;
       let fillsPollFailed = false;
       try { await pollFills(state, seedMids); } catch (e) { fillsPollFailed = true; console.warn('fills', e.message); }
+      // Clear flat entries only after fills are applied. A sell can land after the
+      // balance is already zero; clearing first made that sell look like a new short
+      // and dropped the realized mark P&L of the close.
+      if (!fillsPollFailed) clearFlatEntry(state, book.positions);
       resyncEntry(state, book);
       state.transferThisLoop = 0;
       state.transferBookedLoop = false;
