@@ -791,8 +791,9 @@ export function unexplainedJump({ prev = 0, next = 0, quiet = true } = {}) {
   return 0;
 }
 
-export function dustTopupUsd({ dustUsd = 0, venueMin = 1 } = {}) {
-  return Math.max(0, (Number(venueMin) || 0) - Math.max(0, Number(dustUsd) || 0));
+export function dustTopupUsd({ dustUsd = 0, venueMin = 1, bufferMul = 1 } = {}) {
+  const mul = Math.max(1, Number(bufferMul) || 1);
+  return Math.max(0, (Number(venueMin) || 0) * mul - Math.max(0, Number(dustUsd) || 0));
 }
 
 export function bookSlots({ budget = 0, maxPairs = 1, venueMin = 1 } = {}) {
@@ -1009,7 +1010,8 @@ export function expectedEdgeRow(row, opts = {}) {
   const expHalf = Math.max(quotedHalf, k * horizonBps, need);
   const extra = Math.max(0, expHalf - quotedHalf);
   const fillp = Math.exp(-kappa * extra / 100);
-  const expEdge = fillp * (2 * expHalf - 2 * fee);
+  const rowAdverse = Math.max(0, Number(row && row.adverseBps) || 0);
+  const expEdge = fillp * (2 * expHalf - 2 * fee - rowAdverse * 0.5);
   const minNet = opts.scanMinNetBps != null
     ? Math.max(0, Number(opts.scanMinNetBps) || 0)
     : Math.max(0, Number(opts.minEdgeBps) || 0);
@@ -1137,9 +1139,10 @@ export function bookSlotsScaled({ budget = 0, venueMin = 1, maxPairs = 6 } = {})
   return Math.max(1, Math.min(cap, Math.max(n, 1)));
 }
 
-export function slotClipUsd({ budget = 0, slots = 1, venueMin = 1 } = {}) {
+export function slotClipUsd({ budget = 0, slots = 1, venueMin = 1, haircut = 0.9 } = {}) {
   const n = Math.max(1, Number(slots) || 1);
-  const clip = Math.max(0, Number(budget) || 0) * 0.9 / n;
+  const hc = Number(haircut) > 0 && Number(haircut) <= 1 ? Number(haircut) : 0.9;
+  const clip = Math.max(0, Number(budget) || 0) * hc / n;
   const min = Math.max(0, Number(venueMin) || 0);
   if (clip + 1e-9 < min) return min > 0 && clip + 1e-9 < min ? 0 : clip;
   return clip;
@@ -1321,13 +1324,68 @@ export function applyCapitalShift(state, usd, why) {
   return s;
 }
 
+export function pendingQueueOf(state) {
+  const s = state || {};
+  if (Array.isArray(s.transferPendingQueue)) return s.transferPendingQueue.filter(Boolean).map((p) => ({ ...p }));
+  return s.transferPending ? [{ ...s.transferPending }] : [];
+}
+
+function syncPendingFields(s, queue) {
+  s.transferPendingQueue = queue;
+  s.transferPending = queue.length ? queue[0] : null;
+}
+
+// The v3 balance poll and the quote-cash jump can both see the same deposit
+// (about $28.95 on 2027-01-01, queued twice 194ms apart). Keep one pending.
+export function collapseDuplicateJumpPending(state, windowMs = 15000) {
+  const s = { ...(state || {}) };
+  const queue = pendingQueueOf(s);
+  if (queue.length < 2) return { state: s, removed: 0, usd: 0 };
+  const kept = [];
+  let removed = 0;
+  let usd = 0;
+  for (const item of queue) {
+    const n = Number(item && item.usd) || 0;
+    const t = Number(item && (item.at || item.since)) || 0;
+    const dup = String(item && item.source || '') === 'jump' && kept.some((k) => {
+      if (String(k.source || '') !== 'jump') return false;
+      const kn = Number(k.usd) || 0;
+      const kt = Number(k.at || k.since) || 0;
+      const tol = Math.max(0.02, Math.abs(kn) * 0.02);
+      return Math.abs(kn - n) <= tol && Math.abs(kt - t) <= windowMs;
+    });
+    if (dup) {
+      removed += 1;
+      usd += n;
+      s.pendingShift = (Number(s.pendingShift) || 0) - n;
+      Object.assign(s, applyCapitalShift(s, -n, 'dup-pending'));
+    } else kept.push(item);
+  }
+  if (!removed) return { state: s, removed: 0, usd: 0 };
+  syncPendingFields(s, kept);
+  return { state: s, removed, usd };
+}
+
 export function openPending(state, usd, source, now) {
   const s = { ...(state || {}) };
   const n = Number(usd) || 0;
-  if (!n || s.transferPending) return { state: s, opened: false, id: '' };
-  const id = String(source || 'jump') + '-' + (Number(now) || Date.now());
+  if (!n) return { state: s, opened: false, id: '' };
+  const queue = pendingQueueOf(s);
+  const t = Number(now) || Date.now();
+  if (String(source || 'jump') === 'jump') {
+    const dup = queue.some((p) => {
+      if (String(p.source || '') !== 'jump') return false;
+      const pn = Number(p.usd) || 0;
+      const pt = Number(p.at || p.since) || 0;
+      const tol = Math.max(0.02, Math.abs(pn) * 0.02);
+      return Math.abs(pn - n) <= tol && Math.abs(pt - t) <= 15000;
+    });
+    if (dup) return { state: s, opened: false, id: '' };
+  }
+  const id = String(source || 'jump') + '-' + t + (queue.length ? '-' + queue.length : '');
   const next = applyCapitalShift(s, n, 'pending');
-  next.transferPending = { usd: n, at: Number(now) || Date.now(), since: Number(now) || Date.now(), source: source || 'jump', id };
+  queue.push({ usd: n, at: t, since: t, source: source || 'jump', id });
+  syncPendingFields(next, queue);
   next.pendingShift = (Number(s.pendingShift) || 0) + n;
   next.skipHalt = true;
   return { state: next, opened: true, id };
@@ -1344,13 +1402,17 @@ export function settleTransfer(state, rec) {
   const usd = Number(rec && rec.usd) || 0;
   if (!id || !usd || s.seenLedgers[id]) return { state: s, booked: false };
   let shift = usd;
-  const pending = s.transferPending;
-  if (pending && !rec.inferred) {
-    const tol = Math.max(0.02, Math.abs(Number(pending.usd) || 0) * 0.02);
-    if (Math.abs(usd - Number(pending.usd)) <= tol) {
+  const queue = pendingQueueOf(s);
+  if (queue.length && !rec.inferred) {
+    const idx = queue.findIndex((p) => {
+      const tol = Math.max(0.02, Math.abs(Number(p.usd) || 0) * 0.02);
+      return Math.abs(usd - Number(p.usd)) <= tol;
+    });
+    if (idx >= 0) {
+      const pending = queue.splice(idx, 1)[0];
       shift = usd - Number(pending.usd);
       s.pendingShift = (Number(s.pendingShift) || 0) - Number(pending.usd);
-      s.transferPending = null;
+      syncPendingFields(s, queue);
       s.replacedPending = pending.id || true;
     }
   }
@@ -1369,20 +1431,30 @@ export function settleTransfer(state, rec) {
   next.seenLedgers = { ...(next.seenLedgers || {}), [id]: true };
   if (rec && rec.inferred) {
     next.inferredOpen = { id, usd };
-    next.transferPending = null;
+    if (queue.length) {
+      queue.shift();
+      syncPendingFields(next, queue);
+    } else {
+      syncPendingFields(next, []);
+    }
   }
   return { state: next, booked: true, shift };
 }
 
 export function clearPendingState(state, id) {
   const s = { ...(state || {}) };
-  const p = s.transferPending;
-  if (!p) return { state: s, result: 'no-pending' };
-  if (id && p.id && String(p.id) !== String(id)) return { state: s, result: 'id-mismatch' };
+  const queue = pendingQueueOf(s);
+  if (!queue.length) return { state: s, result: 'no-pending' };
+  let idx = 0;
+  if (id) {
+    idx = queue.findIndex((p) => p && p.id && String(p.id) === String(id));
+    if (idx < 0) return { state: s, result: 'id-mismatch' };
+  }
+  const p = queue.splice(idx, 1)[0];
   const usd = Number(p.usd) || 0;
   const next = usd ? applyCapitalShift(s, -usd, 'pending-reverse') : s;
   next.pendingShift = (Number(s.pendingShift) || 0) - usd;
-  next.transferPending = null;
+  syncPendingFields(next, queue);
   return { state: next, result: 'cleared', usd };
 }
 
@@ -1542,11 +1614,12 @@ export function releaseAllowed({ sessionLossPct = 0, sessionCapPct = 0, stopDist
 // How many min-size clips the bid budget can fund. slotClipUsd only spends 90%
 // of the budget, so the count has to fit inside that haircut or the clip drops
 // under the venue minimum and every bid gates.
-export function fundedSlots({ budget = 0, venueMin = 1, names = 1 } = {}) {
+export function fundedSlots({ budget = 0, venueMin = 1, names = 1, haircut = 0.9 } = {}) {
   const min = Math.max(0.01, Number(venueMin) || 1);
   const b = Math.max(0, Number(budget) || 0);
   const cap = Math.max(1, Number(names) || 1);
-  let n = Math.floor((b * 0.9) / min);
+  const hc = Number(haircut) > 0 && Number(haircut) <= 1 ? Number(haircut) : 0.9;
+  let n = Math.floor((b * hc) / min);
   if (b + 1e-9 >= min && n < 1) n = 1;
   if (!(n > 0)) n = 1;
   return Math.max(1, Math.min(cap, n));
@@ -1639,9 +1712,9 @@ export function parkStepPlan({
 }
 
 // A top-up that costs more than the holding, or a market we no longer list, stays dust.
-export function dustTopupDecision({ dustUsd = 0, venueMin = 1, listed = true } = {}) {
+export function dustTopupDecision({ dustUsd = 0, venueMin = 1, listed = true, bufferMul = 1 } = {}) {
   if (!listed) return { usd: 0, reason: 'unlisted' };
-  const usd = dustTopupUsd({ dustUsd, venueMin });
+  const usd = dustTopupUsd({ dustUsd, venueMin, bufferMul });
   if (!(usd > 0)) return { usd: 0, reason: 'above-min' };
   if (usd > Math.max(0, Number(dustUsd) || 0) + 1e-9) return { usd: 0, reason: 'cost' };
   return { usd, reason: '' };
@@ -1655,25 +1728,31 @@ export function migrateLegacyPending(state, now = 0) {
     s.haltNotional = 0;
     s.haltLossPlan = {};
   }
-  const p = s.transferPending;
-  if (!p) return { state: s, migrated: false, expired: false, usd: 0 };
+  const queue = pendingQueueOf(s);
+  if (!queue.length) return { state: s, migrated: false, expired: false, usd: 0 };
   let migrated = false;
-  if (!p.id) {
-    const since = Number(p.since || p.at) || 0;
-    s.transferPending = { ...p, id: 'legacy-' + since, source: p.source || 'legacy', since };
-    if (s.pendingShift == null) s.pendingShift = 0;
-    migrated = true;
-  }
-  const cur = s.transferPending;
-  const since = Number(cur.since || cur.at) || 0;
+  let expiredUsd = 0;
   const t = Number(now) || Date.now();
-  if (since > 0 && t - since >= 72 * 3600 * 1000) {
-    const usd = Number(cur.usd) || 0;
-    s.unexplained = (Number(s.unexplained) || 0) + usd;
-    s.transferPending = null;
-    return { state: s, migrated, expired: true, usd };
+  const kept = [];
+  for (const item of queue) {
+    let cur = item;
+    if (!cur.id) {
+      const since = Number(cur.since || cur.at) || 0;
+      cur = { ...cur, id: 'legacy-' + since, source: cur.source || 'legacy', since };
+      if (s.pendingShift == null) s.pendingShift = 0;
+      migrated = true;
+    }
+    const since = Number(cur.since || cur.at) || 0;
+    if (since > 0 && t - since >= 72 * 3600 * 1000) {
+      const usd = Number(cur.usd) || 0;
+      s.unexplained = (Number(s.unexplained) || 0) + usd;
+      expiredUsd += usd;
+    } else {
+      kept.push(cur);
+    }
   }
-  return { state: s, migrated, expired: false, usd: 0 };
+  syncPendingFields(s, kept);
+  return { state: s, migrated, expired: expiredUsd !== 0, usd: expiredUsd };
 }
 
 export function neutralEquity({ equity = 0, pending = 0, unexplained = 0 } = {}) {
@@ -1716,11 +1795,11 @@ export function feeTier({ venue = 0, realized = 0, config = 0, fills = 0, stale 
 // One clip for the whole loop, from the starting budget. Never re-divide the
 // remainder. If the haircut drops under the venue minimum but the budget can
 // still pay one order, the clip is exactly that minimum.
-export function loopClipUsd({ budget = 0, slots = 1, venueMin = 1 } = {}) {
+export function loopClipUsd({ budget = 0, slots = 1, venueMin = 1, haircut = 0.9 } = {}) {
   const min = Math.max(0, Number(venueMin) || 0);
   const b = Math.max(0, Number(budget) || 0);
   const n = Math.max(1, Number(slots) || 1);
-  const clip = slotClipUsd({ budget: b, slots: n, venueMin: min });
+  const clip = slotClipUsd({ budget: b, slots: n, venueMin: min, haircut });
   if (!(clip + 1e-9 >= min) && b + 1e-9 >= min) return min;
   return clip;
 }
@@ -1732,6 +1811,14 @@ export function applyBudgetHalve(budget, halve) {
 
 // How much of this loop's clip a row may still buy. `left` and `free` already
 // include this row's own resting bid when a replace is allowed.
+// Per-coin cap: inventory already held plus the bid must stay within cap.
+// Returns the largest new bid (USD) allowed for this coin. Infinity when no cap.
+export function nameCapBidRoom({ cap = 0, heldUsd = 0 } = {}) {
+  const c = Number(cap) || 0;
+  if (!(c > 0)) return Infinity;
+  return Math.max(0, c - Math.max(0, Number(heldUsd) || 0));
+}
+
 export function coinbaseWantUsd({ clip = 0, left = 0, free = 0, venueMin = 1 } = {}) {
   const min = Math.max(0, Number(venueMin) || 0);
   const c = Math.max(0, Number(clip) || 0);

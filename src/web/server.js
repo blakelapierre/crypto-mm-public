@@ -1,7 +1,8 @@
 import http from 'http';
+import { createHash, timingSafeEqual } from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { WebSocketServer } from 'ws';
 import { loadProjectEnv } from '../shared/env.js';
 import { backtestRungs } from '../shared/rungs.js';
@@ -27,6 +28,7 @@ function pushLog(name, line) {
   botLogs.set(name, arr);
 }
 function startBot(name) {
+  if (REQUIRE_DASHBOARD_TOKEN) throw new Error('Starting bots from the dashboard is disabled on this deployment');
   const spec = BOT_CMDS[name];
   if (!spec) throw new Error('unknown bot ' + name);
   const cur = botKids.get(name);
@@ -52,15 +54,31 @@ const BOT_CMDS = {
   grid: ['src/bots/grid/index.js', 'configs/grid.env'],
   comp: ['src/bots/comp/index.js', 'configs/comp.env'],
 };
+let maskedCache = { at: 0, masked: {} };
+function maskedBots() {
+  const now = Date.now();
+  if (now - maskedCache.at < 60000) return maskedCache.masked;
+  const masked = {};
+  for (const name of Object.keys(BOT_CMDS)) {
+    try {
+      const r = spawnSync('systemctl', ['is-enabled', 'crypto-mm-' + name], { encoding: 'utf8', timeout: 3000 });
+      masked[name] = String(r.stdout || '').trim() === 'masked';
+    } catch { masked[name] = false; }
+  }
+  maskedCache = { at: now, masked };
+  return masked;
+}
 function botRunning() {
   const out = {};
   for (const name of Object.keys(BOT_CMDS)) {
     const kid = botKids.get(name);
     out[name] = !!(kid && kid.exitCode == null && !kid.killed);
   }
+  out.masked = maskedBots();
   return out;
 }
 function reloadBot(name) {
+  if (REQUIRE_DASHBOARD_TOKEN) throw new Error('Reloading bots from the dashboard is disabled on this deployment');
   const kid = botKids.get(name);
   if (!kid) return { ok: false, error: 'not running from UI' };
   kid.kill('SIGUSR2');
@@ -98,7 +116,10 @@ function noteKpiSpark(bot, snap) {
   kpiSparks.set(bot, arr);
 }
 function kpiSeries(bot, key) {
-  return (kpiSparks.get(bot) || []).map((x) => ({ t: x.t, p: Number((x.v || {})[key]) }));
+  return (kpiSparks.get(bot) || []).map((x) => {
+    const v = (x.v || {})[key];
+    return { t: x.t, p: v == null || !Number.isFinite(Number(v)) ? null : Number(v) };
+  });
 }
 
 function noteSparks(bot, markets) {
@@ -203,11 +224,22 @@ function sparkFillsFor(bot, symbol) {
   return (sparkFills.get(bot + ':' + String(symbol || '').toUpperCase()) || []).filter((f) => Date.parse(f.ts || 0) >= cut);
 }
 
+const REQUIRE_DASHBOARD_TOKEN = process.env.DASHBOARD_REQUIRE_TOKEN === '1';
+if (REQUIRE_DASHBOARD_TOKEN && !TOKEN) {
+  console.error('STATUS_TOKEN is required');
+  process.exit(1);
+}
 function auth(req) {
-  if (!TOKEN) return true;
-  const h = req.headers['x-status-token'] || '';
-  const q = new URL(req.url, 'http://local').searchParams.get('token');
-  return h === TOKEN || q === TOKEN;
+  if (!TOKEN) return !REQUIRE_DASHBOARD_TOKEN;
+  const same = (v) => typeof v === 'string' && v.length > 0 &&
+    timingSafeEqual(createHash('sha256').update(v).digest(), createHash('sha256').update(TOKEN).digest());
+  let u;
+  try { u = new URL(req.url, 'http://local'); } catch { return false; }
+  if (same(req.headers['x-status-token']) || same(u.searchParams.get('token'))) return true;
+  return String(req.headers.cookie || '').split(';').some((c) => {
+    const t = c.trim();
+    return t.startsWith('crypto_mm_status=') && same(t.slice('crypto_mm_status='.length));
+  });
 }
 function mergeFills(prev, incoming) {
   const map = new Map();
@@ -234,10 +266,10 @@ function mergeMarkets(prev, incoming) {
       ...m,
       orders,
       orderTs: live ? old.orderTs : (m.orders ? Date.now() : old.orderTs),
-      bidUsd: open.length ? fromBook('buy') : (m.bidUsd != null ? m.bidUsd : old.bidUsd),
-      askUsd: open.length ? fromBook('sell') : (m.askUsd != null ? m.askUsd : old.askUsd),
-      bids: open.length ? open.filter((o) => o.side === 'buy').length : m.bids,
-      asks: open.length ? open.filter((o) => o.side === 'sell').length : m.asks,
+      bidUsd: open.length ? fromBook('buy') : (Array.isArray(orders) && m.orders ? 0 : (m.bidUsd != null ? m.bidUsd : old.bidUsd)),
+      askUsd: open.length ? fromBook('sell') : (Array.isArray(orders) && m.orders ? 0 : (m.askUsd != null ? m.askUsd : old.askUsd)),
+      bids: open.length ? open.filter((o) => o.side === 'buy').length : (Array.isArray(orders) && m.orders ? 0 : m.bids),
+      asks: open.length ? open.filter((o) => o.side === 'sell').length : (Array.isArray(orders) && m.orders ? 0 : m.asks),
     });
   }
   if (seen.size) {
@@ -245,8 +277,43 @@ function mergeMarkets(prev, incoming) {
   }
   return [...by.values()];
 }
+function dashEnrich(b) {
+  if (!b || !/^as-/.test(String(b.bot || ''))) return b;
+  const pnl = { ...(b.pnl || {}) };
+  if (pnl.makerPnl == null && pnl.makerCapture != null) pnl.makerPnl = Number(pnl.makerCapture) || 0;
+  if (pnl.walletGain == null && pnl.tradingPnl != null) pnl.walletGain = Number(pnl.tradingPnl) || 0;
+  if (pnl.startedAt == null) pnl.startedAt = pnl.startTime || pnl.sessionStart || b.sessionStart || null;
+  if (pnl.takerFees == null) pnl.takerFees = 0;
+  const markets = (b.markets || []).map((m) => {
+    const orders = (m.orders || []).map((o) => ({ ...o, usd: o.usd != null ? o.usd : (Number(o.price) || 0) * (Number(o.size) || 0), level: o.level != null ? o.level : 1 }));
+    const open = orders.filter((o) => String(o.status || 'open') === 'open');
+    const out = { ...m, orders };
+    if (!open.length) {
+      if (!(Number(out.bids) > 0)) out.bidUsd = 0;
+      if (!(Number(out.asks) > 0)) out.askUsd = 0;
+    }
+    if (out.fee == null && pnl.feeBps != null) out.fee = pnl.feeBps;
+    return out;
+  });
+  let working = b.working;
+  if (!working) {
+    let bids = 0; let asks = 0;
+    for (const m of markets) {
+      const open = (m.orders || []).filter((o) => String(o.status || 'open') === 'open');
+      if (open.length) {
+        bids += open.filter((o) => o.side === 'buy').reduce((s, o) => s + Number(o.usd || 0), 0);
+        asks += open.filter((o) => o.side === 'sell').reduce((s, o) => s + Number(o.usd || 0), 0);
+      } else {
+        bids += Number(m.bidUsd || 0); asks += Number(m.askUsd || 0);
+      }
+    }
+    working = { bids, asks, fills: pnl.fills != null ? pnl.fills : (b.fills || []).length };
+  }
+  const fills = (b.fills || []).map((f) => ({ ...f, notional: f.notional != null ? f.notional : (Number(f.price) || 0) * (Number(f.size) || 0) }));
+  return { ...b, pnl, markets, working, fills };
+}
 function collect() {
-  return [...bots.values()].sort((a, b) => String(a.bot).localeCompare(String(b.bot))).map((b) => ({
+  return [...bots.values()].map(dashEnrich).sort((a, b) => String(a.bot).localeCompare(String(b.bot))).map((b) => ({
     ...b,
     kpiSpark: {
       wallet: kpiSeries(b.bot, 'wallet'),
@@ -258,7 +325,7 @@ function collect() {
       bank: kpiSeries(b.bot, 'bank'),
     },
     edgeBps: b.edgeBps,
-    markets: (b.markets || []).map((m) => ({ ...m, spark: sparkSeries(b.bot, m.symbol), volSpark: volSparks.get(b.bot + ':' + m.symbol) || [], rangeSpark: rangeSparks.get(b.bot + ':' + String(m.symbol).toUpperCase()) || [], sparkFills: sparkFillsFor(b.bot, m.symbol), rungs: backtestRungs(sparkSeries(b.bot, m.symbol), parseFloat(m.fee)), edgeBps: m.edgeBps })),
+    markets: (b.markets || []).map((m) => ({ ...m, spark: sparkSeries(b.bot, m.symbol), volSpark: volSparks.get(b.bot + ':' + m.symbol) || [], rangeSpark: rangeSparks.get(b.bot + ':' + String(m.symbol).toUpperCase()) || [], sparkFills: (Array.isArray(m.sparkFills) && m.sparkFills.length) ? m.sparkFills : sparkFillsFor(b.bot, m.symbol), rungs: backtestRungs(sparkSeries(b.bot, m.symbol), parseFloat(m.fee)), edgeBps: m.edgeBps })),
     movers: (b.movers || []).map((m) => ({ ...m, rangeSpark: rangeSparks.get(b.bot + ':' + String(m.symbol).toUpperCase()) || [] })),
     moversVol: (b.moversVol && b.moversVol.length) ? b.moversVol : (lastMovers.get(b.bot+':vol') || []),
     moversPrice: (b.moversPrice && b.moversPrice.length) ? b.moversPrice : (lastMovers.get(b.bot+':px') || []),
@@ -293,7 +360,7 @@ function draw(d){
   const fills=(b.fills||[]).filter(f=>String(f.symbol||'').toUpperCase()===symbol).slice(-20).reverse();
   const orders=(m.orders||[]).slice().sort((a,c)=>Number(c.price)-Number(a.price));
   document.getElementById('root').innerHTML=
-    '<div class="card"><p>mid '+esc(m.mid)+'  weight '+esc(m.w||'')+'  vol '+esc(m.vol||'')+'  fee '+esc(m.fee||'')+'  edge '+(m.edgeBps==null?'':m.edgeBps)+'</p><p>'+esc(m.why||'')+'</p>'+
+    '<div class="card"><p>mid '+(m.closed&&!(Number(m.mid)>0)?'—':esc(m.mid))+'  weight '+esc(m.w||'')+'  vol '+esc(m.vol||'')+'  fee '+esc(m.fee||'')+'  edge '+(m.edgeBps==null?'':m.edgeBps)+'</p><p>'+esc(m.why||'')+'</p>'+
     '<p>maker '+n(m.makerPnl)+'  price '+n(m.pricePnl)+'  fees '+n(m.fees)+'  inv $'+n(m.invUsd)+'  buy $'+n(m.buyUsd)+'  sell $'+n(m.sellUsd)+'</p>'+
     spark(m.spark,m.sparkFills)+spark(m.volSpark)+spark(m.rangeSpark)+'</div>'+
     '<div class="card"><h2>orders</h2><table><tr><th>side</th><th>lvl</th><th>px</th><th>size</th><th>$</th><th>status</th></tr>'+
@@ -323,7 +390,7 @@ function draw(d){
   document.getElementById('root').innerHTML=rows.map(function(b){
     const p=b.pnl||{}; const w=b.working||{};
     const mk=(b.markets||[]).map(function(m){
-      return '<tr><td>'+esc(m.symbol)+'</td><td>'+esc(m.mid)+'</td><td>'+esc(m.w||'')+'</td><td>'+(m.bids||0)+'/'+(m.asks||0)+'</td><td>'+n(m.bidUsd)+'</td><td>'+n(m.askUsd)+'</td><td>'+n(m.buyUsd)+'</td><td>'+n(m.sellUsd)+'</td></tr>';
+      return '<tr'+(m.closed?' style="opacity:.45" title="not quoted now"':'')+'><td>'+esc(m.symbol)+(m.closed?' (not quoted)':'')+'</td><td>'+(m.closed&&!(Number(m.mid)>0)?'—':esc(m.mid))+'</td><td>'+esc(m.w||'')+'</td><td>'+(m.bids||0)+'/'+(m.asks||0)+'</td><td>'+n(m.bidUsd)+'</td><td>'+n(m.askUsd)+'</td><td>'+n(m.buyUsd)+'</td><td>'+n(m.sellUsd)+'</td></tr>';
     }).join('');
     return '<div class="card"><h2>'+esc(b.bot)+' '+esc(b.exchange||'')+'</h2><p>wallet '+s(p.walletGain)+'  price '+s(p.pricePnl)+'  maker '+s(p.makerPnl)+'  fees '+s(-(p.fees||0))+'  cash '+n(w.cash)+'  inv '+n(w.inventory)+'  eq '+n(w.equity)+'</p><table><tr><th>mkt</th><th>mid</th><th>w</th><th>b/a</th><th>bid$</th><th>ask$</th><th>buy$</th><th>sell$</th></tr>'+mk+'</table></div>';
   }).join('')||'<p>no bot reports</p>';
@@ -443,8 +510,8 @@ tr.mid,tr.mid td{color:#79c0ff;font-weight:600}
   <h2>API keys</h2>
   <p class="age">Saved on this box only, in data/keys.env. Leave a field blank to keep the current value.</p>
   <form id="keyform">
-    <label>ladder key <input name="COINBASE_API_KEY" autocomplete="off"/></label>
-    <label>ladder secret <input name="COINBASE_API_SECRET" type="password" autocomplete="off"/></label>
+    <label>as-coinbase key <input name="COINBASE_API_KEY" autocomplete="off"/></label>
+    <label>as-coinbase secret <input name="COINBASE_API_SECRET" type="password" autocomplete="off"/></label>
     <label>grid key <input name="GRID_COINBASE_API_KEY" autocomplete="off"/></label>
     <label>grid secret <input name="GRID_COINBASE_API_SECRET" type="password" autocomplete="off"/></label>
     <label>ape key <input name="APE_COINBASE_API_KEY" autocomplete="off"/></label>
@@ -489,7 +556,7 @@ function fmtSpread(m){
 }
 
 function projectOf(b){
-  const started=(b.pnl&&b.pnl.startedAt)||(b.proj&&b.proj.startedAt)||b.ts;
+  const started=startMs(b);
   const hours=Math.max((Date.now()-(started||Date.now()))/3600000, 1/60);
   const vol=sumMarkets(b,'buyUsd')+sumMarkets(b,'sellUsd');
   const pnl=b.pnl||{};
@@ -539,7 +606,7 @@ function sparkDigits(vals){
   return 6;
 }
 function sparkSvg(points, fills, orders, opt){
-  const ptsIn=(!points||!points.length)?[]:points[0].p!=null?points:points.map(function(p){return {t:0,p:p};});
+  const ptsIn=(!points||!points.length)?[]:(typeof points[0]==='object'&&points[0]!==null?points:points.map(function(p){return {t:0,p:p};})).filter(function(x){return x&&x.p!=null&&Number.isFinite(Number(x.p));}).map(function(x){return {t:x.t,p:Number(x.p)};});
   if(ptsIn.length<2) return '';
   const w=(opt&&opt.w)||88,h=(opt&&opt.h)||28;
   const t0=ptsIn[0].t, t1=ptsIn[ptsIn.length-1].t || t0+1;
@@ -629,14 +696,14 @@ function orderBook(m){
   }
   const row=(cls,side,px,vs,size,usd,st,id,proj)=>
     '<tr class="'+cls+'"><td>'+side+'</td><td class="px">'+esc(px)+'</td><td>'+esc(vs)+'</td><td>'+esc(size)+'</td><td>'+esc(usd)+'</td><td>'+(proj!=null&&proj!==''?'<span class="'+(Number(proj)>=0?'up':'dn')+'">'+fmt(Number(proj))+'</span>':'')+'</td><td>'+esc(st)+'</td><td>'+esc(id)+'</td></tr>';
-  const lines=sells.map(o=>row('sell','SELL L'+o.level,fmtPx(o.price,d),pctMid(o.price),o.size,'$'+Number(o.usd||0).toFixed(2),o.status||'',o.id||'',o.proj));
-  lines.push(row('mid','MID',fmtPx(m.mid,d),fmtSpread(m),'','','','',''));
-  buys.forEach(o=>lines.push(row('buy','BUY L'+o.level,fmtPx(o.price,d),pctMid(o.price),o.size,'$'+Number(o.usd||0).toFixed(2),o.status||'',o.id||'','')));
+  const lines=sells.map(o=>row('sell','SELL'+(o.level!=null?' L'+o.level:''),fmtPx(o.price,d),pctMid(o.price),o.size,'$'+Number(o.usd!=null?o.usd:(Number(o.price)||0)*(Number(o.size)||0)).toFixed(2),o.status||'',o.id||'',o.proj));
+  lines.push(row('mid','MID',(m.closed&&!(Number(m.mid)>0)?'—':fmtPx(m.mid,d)),fmtSpread(m),'','','','',''));
+  buys.forEach(o=>lines.push(row('buy','BUY'+(o.level!=null?' L'+o.level:''),fmtPx(o.price,d),pctMid(o.price),o.size,'$'+Number(o.usd!=null?o.usd:(Number(o.price)||0)*(Number(o.size)||0)).toFixed(2),o.status||'',o.id||'','')));
   const fills=(m.sparkFills||[]).slice().sort(function(a,c){return Date.parse(c.ts||0)-Date.parse(a.ts||0);}).slice(0,5);
   const fl=fills.map(function(f){
     const side=String(f.side||'').toLowerCase();
-    const when=(f.ts||'').replace('T',' ').replace('Z','').slice(11,19);
-    const usd=Number(f.notional||f.filledValue||((Number(f.price)||0)*(Number(f.size)||0)))||0;
+    const when=ptTime(f.time||f.ts);
+    const usd=fillUsd(f);
     return '<div class="'+side+'">'+when+' '+side.toUpperCase()+' '+esc(f.price)+' × '+esc(f.size)+' $'+usd.toFixed(2)+'</div>';
   }).join('')||'<div class="age">no fills</div>';
   const rg=m.rungs; const rtxt=rg?('L'+rg.levels+' @ '+rg.stepBps+'bps · '+rg.touches+' x · edge '+Number(rg.edgePct).toFixed(2)+'%'):'rungs n/a';
@@ -659,8 +726,8 @@ function fillsTable(b){
   const body=rows.map(f=>{
     const side=String(f.side||'').toUpperCase();
     const cls=side==='SELL'?'sell':'buy';
-    const when=(f.ts||'').replace('T',' ').replace('Z','').slice(11,19);
-    const notion=Number(f.notional||f.filledValue||0);
+    const when=ptTime(f.time||f.ts)+' PT';
+    const notion=fillUsd(f);
     const feeN=Number(f.fee||0);
     const bps=notion>0&&feeN?((feeN/notion)*10000).toFixed(1)+'bps':'';
     return '<tr class="'+cls+'"><td>'+esc(when)+'</td><td>'+side+'</td><td>'+esc(f.symbol||f.pair||'')+'</td><td class="px">'+esc(f.price)+'</td><td>'+esc(f.size)+'</td><td>'+fmtN(notion)+'</td><td>'+(feeN?feeN.toFixed(6):'')+'</td><td>'+bps+'</td></tr>';
@@ -676,8 +743,28 @@ function tierCd(b){
   const s=Math.max(0,Math.floor((n-Date.now())/1000));
   return Math.floor(s/60)+'m'+(s%60).toString().padStart(2,'0')+'s';
 }
+function startMs(b){
+  const p=(b&&b.pnl)||{};
+  const cands=[p.startedAt,p.startTime,p.sessionStart,b&&b.sessionStart,b&&b.startedAt];
+  for(const c of cands){
+    if(c==null||c==='') continue;
+    const t=typeof c==='number'?c:Date.parse(c);
+    if(Number.isFinite(t)&&t>0) return t;
+  }
+  return (b&&b.ts)||null;
+}
+function ptTime(ts){
+  const t=typeof ts==='number'?ts:Date.parse(ts||'');
+  if(!Number.isFinite(t)) return '';
+  try{ return new Date(t).toLocaleTimeString('en-US',{timeZone:'America/Los_Angeles',hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'}).replace(/^24:/,'00:'); }catch(e){ return new Date(t).toISOString().slice(11,19); }
+}
+function fillUsd(f){
+  const n=Number(f.notional||f.filledValue||0);
+  if(n>0) return n;
+  return (Number(f.price)||0)*(Number(f.size)||0);
+}
 function sessAge(b){
-  const t0=(b.pnl&&b.pnl.startedAt)||b.startedAt||b.ts;
+  const t0=startMs(b);
   if(!t0) return '';
   const s=Math.max(0,Math.floor((Date.now()-Number(t0))/1000));
   if(s<90) return s+'s';
@@ -723,8 +810,8 @@ function holdFillsTable(b){
 function card(b){
   const p=b.pnl||{};
   const w=b.working||{};
-  const mk=[...(b.markets||[])].sort((x,y)=>weightOf(y)-weightOf(x)).map(m=>
-    '<tr><td><a href="/market?bot='+encodeURIComponent(b.bot)+'&symbol='+encodeURIComponent(m.symbol)+'">'+esc(m.symbol)+'</a><div>'+sparkSvg(m.spark, m.sparkFills, m.orders)+'</div></td><td>'+esc(fmtPx(m.mid,priceDigits(m.orders)))+'</td><td>'+esc(fmtSpread(m))+'</td><td>'+(m.edgeBps==null?'':((Number(m.edgeBps)>=0?'+':'')+Number(m.edgeBps).toFixed(0)))+'</td><td>'+m.bids+'/'+m.asks+
+  const mk=[...(b.markets||[])].sort((x,y)=>(x.closed?1:0)-(y.closed?1:0)||weightOf(y)-weightOf(x)).map(m=>
+    '<tr'+(m.closed?' style="opacity:.45" title="not quoted now"':'')+'><td><a href="/market?bot='+encodeURIComponent(b.bot)+'&symbol='+encodeURIComponent(m.symbol)+'">'+esc(m.symbol)+'</a>'+(m.closed?' <small>not quoted</small>':'')+'<div>'+sparkSvg(m.spark, m.sparkFills, m.orders)+'</div></td><td>'+(m.closed&&!(Number(m.mid)>0)?'—':esc(fmtPx(m.mid,priceDigits(m.orders))))+'</td><td>'+esc(fmtSpread(m))+'</td><td>'+(m.edgeBps==null?'':((Number(m.edgeBps)>=0?'+':'')+Number(m.edgeBps).toFixed(0)))+'</td><td>'+m.bids+'/'+m.asks+
     '<div class="ord">bid $'+fmtN(m.bidUsd)+' / ask $'+fmtN(m.askUsd)+'</div></td>'+
     '<td>'+fmtN(m.bidUsd)+'</td><td>'+fmtN(m.askUsd)+'</td><td>'+fmtN(m.invUsd)+'</td><td>'+fmtN(m.fills)+'</td><td>'+fmtN(m.buyUsd)+'</td><td>'+fmtN(m.sellUsd)+
     '</td><td>'+esc(m.vol)+'</td><td>'+esc(m.fee)+'</td><td>'+esc(m.w)+'</td></tr>'+
@@ -732,7 +819,7 @@ function card(b){
   ).join('');
   const age=b.ts?Math.round((Date.now()-b.ts)/1000)+'s ago':'';
   const q=projectOf(b);
-  const t0=(b.pnl&&b.pnl.startedAt)||b.ts||Date.now();
+  const t0=startMs(b)||Date.now();
   return '<section class="card"><h2>'+esc(b.bot)+' <small>'+esc(b.exchange||'')+' '+esc(b.quote||'')+
     ' · '+sessAge(b)+'</small> <span class="age">'+age+'</span></h2><div class="kpi">'+
     '<div><label>Wallet</label><b>'+fmt(p.walletGain)+'</b><span>'+fmtN(p.lastEquity)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet)+projLines(q,'wallet',(b.kpiSpark||{}).wallet,t0,true)+'</div>'+
@@ -741,7 +828,7 @@ function card(b){
     '<div><label>FEES</label><b>'+fmt(p.fees!=null?-p.fees:null)+'</b>'+sparkSvg((b.kpiSpark||{}).fees)+projLines({fees:q.fees!=null?-q.fees:0},'fees',(b.kpiSpark||{}).fees,t0,true)+'</div>'+
     '<div><label>NET</label><b>'+fmt(p.netMaker!=null?p.netMaker:(Number(p.makerPnl||0)-Number(p.fees||0)))+'</b>'+sparkSvg((b.kpiSpark||{}).net)+projLines(q,'net',(b.kpiSpark||{}).net,t0,true)+'</div>'+
     '<div><label>TAKER</label><b>'+fmt(p.takerFees!=null?-p.takerFees:null)+'</b></div>'+
-    '<div><label>GAP</label><b>'+fmt(p.otherPnl)+'</b></div>'+
+    (p.otherPnl==null&&/^as-/.test(String(b.bot||''))?'':'<div><label>GAP</label><b>'+fmt(p.otherPnl)+'</b></div>')+
     '<div><label>BANK</label><b>'+fmt(b.banked)+'</b></div>'+
     '<div><label>Buy orders</label><b>$'+fmtN(w.bids)+'</b></div>'+
     '<div><label>Sell orders</label><b>$'+fmtN(w.asks)+'</b></div>'+
@@ -751,13 +838,13 @@ function card(b){
     '<div><label>Hold x</label><b>'+fmt(w.holdRealized)+'</b></div>'+
     '<div><label>Cash '+esc(b.quote||'')+'</label><b>$'+fmtN(w.cash)+'</b></div>'+
     '<div><label>Cash on bids</label><b>$'+fmtN(w.cashHold)+'</b></div>'+
-    '<div><label>Equity</label><b>$'+fmtN(w.equity||p.lastEquity)+'</b><span>eq $'+fmtN(p.lastEquity)+' capital $'+fmtN(p.capitalBaseline)+' trading '+(Number(p.tradingPnl)>=0?'+':'')+fmt(p.tradingPnl)+' ('+(Number(p.lifetimePct)>=0?'+':'')+Number(p.lifetimePct||0).toFixed(1)+'%) resid $'+fmtN(p.resid)+' pending $'+fmtN(p.pending)+(p.feeBps!=null?' fee '+Number(p.feeBps).toFixed(0)+'bp '+esc(p.feeSrc||''):'')+(p.releaseLoss!=null?' rel $'+fmtN(p.releaseLoss):'')+(p.parkedN!=null?' parked '+p.parkedN+'/$'+fmtN(p.parkedUsd):'')+(p.probation!=null?' probation '+p.probation:'')+(p.stopDistPp!=null?' stopDist '+Number(p.stopDistPp).toFixed(1)+'pp':'')+(p.best?' best '+esc(p.best):'')+(p.carryBps!=null?' carry '+Number(p.carryBps).toFixed(2)+'bp/h':'')+'</span></div>'+
+    '<div><label>Equity</label><b>$'+fmtN(w.equity||p.lastEquity)+'</b><span>eq $'+fmtN(p.lastEquity)+' capital $'+fmtN(p.capitalBaseline)+' trading '+fmt(p.tradingPnl)+' ('+(Number(p.lifetimePct)>=0?'+':'')+Number(p.lifetimePct||0).toFixed(1)+'%) resid $'+fmtN(p.resid)+' pending $'+fmtN(p.pending)+(p.feeBps!=null?' fee '+Number(p.feeBps).toFixed(0)+'bp '+esc(p.feeSrc||''):'')+(p.releaseLoss!=null?' rel $'+fmtN(p.releaseLoss):'')+(p.parkedN!=null?' parked '+p.parkedN+'/$'+fmtN(p.parkedUsd):'')+(p.probation!=null?' probation '+p.probation:'')+(p.stopDistPp!=null?' stopDist '+Number(p.stopDistPp).toFixed(1)+'pp':'')+(p.best?' best '+esc(p.best):'')+(p.carryBps!=null?' carry '+Number(p.carryBps).toFixed(2)+'bp/h':'')+'</span></div>'+
     '<div><label>Fills</label><b>'+(w.fills!=null?String(w.fills):String((b.fills||[]).length))+'</b></div>'+
     '<div><label>Vol buy</label><b>'+fmtN(sumMarkets(b,'buyUsd'))+'</b></div>'+
     '<div><label>Vol sell</label><b>'+fmtN(sumMarkets(b,'sellUsd'))+'</b></div>'+
     '<div><label>Vol</label><b>'+fmtN(sumMarkets(b,'buyUsd')+sumMarkets(b,'sellUsd'))+'</b>'+sparkSvg((b.kpiSpark||{}).vol)+projLines(q,'vol',(b.kpiSpark||{}).vol,t0,false)+'</div>'+
     '<div><label>Bank run</label><b>'+fmt(b.bankedRun)+'</b>'+sparkSvg((b.kpiSpark||{}).bank)+projLines(q,'bank',(b.kpiSpark||{}).bank,t0,true)+'</div>'+
-    '<div><label>Edge 1h</label><b>'+(b.edgeBps==null?'n/a':(Number(b.edgeBps)>=0?'+':'')+Number(b.edgeBps).toFixed(0)+'bps')+'</b></div></div>'+
+    (b.edgeBps==null&&/^as-/.test(String(b.bot||''))?'':'<div><label>Edge 1h</label><b>'+(b.edgeBps==null?'n/a':(Number(b.edgeBps)>=0?'+':'')+Number(b.edgeBps).toFixed(0)+'bps')+'</b></div>')+'</div>'+
     
     '<div class="split"><div class="wallet">'+walletTable(b)+'</div><div class="markets"><table><thead><tr><th>Mkt</th><th>mid</th><th>spr</th><th>edge</th><th>bid/ask</th><th>bid$</th><th>ask$</th><th>inv$</th><th>fills</th><th>buy vol</th><th>sell vol</th><th>vol</th><th>fee</th><th>w</th></tr></thead><tbody>'+
     (mk||'<tr><td colspan="10">no markets</td></tr>')+'</tbody></table></div></div>'+liveCfgForm(b)+holdFillsTable(b)+fillsTable(b)+apiBlock(b)+'</section>';
@@ -780,7 +867,7 @@ function boardHtml(rows){
       const maker=Number(c.m.makerPnl||0), fees=Number(c.m.fees||0), price=Number(c.m.pricePnl||0);
       const net=maker+price+(-Math.abs(fees));
       const netCls=net>0?'up':(net<0?'dn':'');
-      return '<a class="cell" href="/market?bot='+encodeURIComponent(b.bot)+'&symbol='+encodeURIComponent(c.m.symbol)+'"><div class="sym">'+esc(c.m.symbol)+'</div>'+
+      return '<a class="cell" '+(c.m.closed?'style="opacity:.45" title="not quoted now" ':'')+'href="/market?bot='+encodeURIComponent(b.bot)+'&symbol='+encodeURIComponent(c.m.symbol)+'"><div class="sym">'+esc(c.m.symbol)+'</div>'+
         sparkSvg(c.m.spark,c.m.sparkFills,c.m.orders,{w:88,h:28})+
         sparkSvg(c.m.volSpark,null,null,{w:88,h:16})+
         sparkSvg(c.m.rangeSpark,null,null,{w:88,h:16})+
@@ -796,14 +883,14 @@ function boardHtml(rows){
       '<div class="why">'+(b.selection&&b.selection.rows||[]).map(function(r){return esc(r.symbol)+' '+esc(r.state)+': '+esc(r.why);}).join(' · ')+'</div>'+
       '<div class="hdr-stats">'+
         '<div class="col"><label>wallet</label><b>'+fmt(wal)+'</b><span>$'+fmtN(eq)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet,null,null,{w:56,h:16})+'<span>/h '+fmt(q.wallet)+'</span><span>/d '+fmt(q.wallet*24)+'</span><span class="pw">/7d '+fmt(q.wallet*24*7)+'</span><span class="pm">/30d '+fmt(q.wallet*24*30)+'</span><span class="py">/365d '+fmt(q.wallet*24*365)+'</span></div>'+
-        '<div class="col"><label>edge 1h</label><b>'+(edge==null?'n/a':(Number(edge)>=0?'+':'')+Number(edge).toFixed(0)+'bps')+'</b></div>'+
+        (edge==null&&/^as-/.test(String(b.bot||''))?'':'<div class="col"><label>edge 1h</label><b>'+(edge==null?'n/a':(Number(edge)>=0?'+':'')+Number(edge).toFixed(0)+'bps')+'</b></div>')+
         '<div class="col"><label>vol</label><b>$'+fmtN(volNow)+'</b>'+sparkSvg((b.kpiSpark||{}).vol,null,null,{w:56,h:18})+'<span>/h $'+fmtN(q.vol)+'</span><span>/d $'+fmtN(q.vol*24)+'</span><span class="pw">/7d $'+fmtN(q.vol*24*7)+'</span><span class="pm">/30d $'+fmtN(q.vol*24*30)+'</span><span class="py">/365d $'+fmtN(q.vol*24*365)+'</span></div>'+
         '<div class="col"><label>buys</label><b>$'+fmtN((b.working||{}).bids)+'</b></div>'+
         '<div class="col"><label>sells</label><b>$'+fmtN((b.working||{}).asks)+'</b></div>'+
         '<div class="col"><label>book</label><b>$'+fmtN(Number((b.working||{}).bids||0)+Number((b.working||{}).asks||0))+'</b></div>'+
         '<div class="col"><label>cash</label><b>$'+fmtN((b.working||{}).cash)+'</b></div>'+
         '<div class="col"><label>inv</label><b>$'+fmtN((b.working||{}).inventory)+'</b></div>'+
-        '<div class="col"><label>fills</label><b>'+((b.working&&b.working.fills)!=null?String(b.working.fills):'0')+'</b></div>'+
+        '<div class="col"><label>fills</label><b>'+((b.working&&b.working.fills)!=null?String(b.working.fills):String((b.pnl&&b.pnl.fills)!=null?b.pnl.fills:(b.fills||[]).length))+'</b></div>'+
         '<div class="col"><label>bank</label><b>$'+fmtN(b.bankedRun)+'</b><span>/h '+fmt(q.bank)+'</span><span>/d '+fmt(q.bank*24)+'</span><span class="pw">/7d '+fmt(q.bank*24*7)+'</span><span class="pm">/30d '+fmt(q.bank*24*30)+'</span><span class="py">/365d '+fmt(q.bank*24*365)+'</span></div>'+
         '<div class="col"><label>hold</label><b>$'+fmtN((b.working||{}).holdUsd)+'</b><span>gain '+fmt((b.working||{}).holdGain)+'</span></div>'+
         '<div class="col"><label>hold x</label><b>'+fmt((b.working||{}).holdRealized)+'</b></div>'+
@@ -907,7 +994,7 @@ function holdHtml(rows){
 function render(data){
   if(data&&data.logs){
     const box=document.getElementById('botlogs');
-    const names=['ladder','grid','comp'].filter(function(n){return data.logs[n];});
+    const names=Object.keys(data.logs||{});
     names.forEach(function(k){
       let card=document.getElementById('log-'+k);
       if(!card){
@@ -971,7 +1058,7 @@ function connect(){
 const TOKEN_Q=${JSON.stringify(TOKEN ? '?token=' + TOKEN : '')};
 function botCtl(running){
   const names=['ladder','grid','comp'];
-  document.getElementById('botctl').innerHTML=names.map(function(n){
+  document.getElementById('botctl').innerHTML=names.filter(function(n){return !(running&&running.masked&&running.masked[n]);}).map(function(n){
     const on=running&&running[n];
     return '<button data-bot="'+n+'" data-act="'+(on?'stop':'start')+'">'+(on?'stop ':'start ')+n+'</button>'+(on?'<button data-bot="'+n+'" data-act="reload">reload '+n+'</button>':'');
   }).join(' ');
@@ -1020,9 +1107,27 @@ function payload() {
   for (const [ex, row] of venueScans) scans[ex] = { ranked: (row.ranked || []).slice(0, 8), ts: row.ts };
   return JSON.stringify({ bots: collect(), sessions: cachedSessionSummaries(), running: botRunning(), scans });
 }
+let journalCache = { at: 0, lines: null };
+function journalLines(unit) {
+  const now = Date.now();
+  if (journalCache.lines && now - journalCache.at < 4000) return journalCache.lines;
+  try {
+    const r = spawnSync('journalctl', ['-u', unit, '-n', '150', '--no-pager', '-o', 'short-iso'], { encoding: 'utf8', timeout: 4000, maxBuffer: 4 * 1024 * 1024 });
+    const txt = String(r.stdout || '');
+    if (r.status !== 0 || !txt.trim() || /No journal files were opened|insufficient permissions/i.test(String(r.stderr || ''))) {
+      journalCache = { at: now, lines: ['journal unavailable: ' + String(r.stderr || r.error || 'no output').trim().slice(0, 160)] };
+    } else {
+      journalCache = { at: now, lines: txt.trim().split('\n').map((l) => l.replace(/^\S+ \S+ /, '').replace(/^node\[\d+\]: /, '').slice(0, 220)) };
+    }
+  } catch (e) {
+    journalCache = { at: now, lines: ['journal error: ' + String(e && e.message || e).slice(0, 160)] };
+  }
+  return journalCache.lines;
+}
 function logsPayload() {
   const logs = {};
   for (const [k, v] of botLogs) logs[k] = v.slice(-200);
+  if (!logs['as-coinbase']) logs['as-coinbase'] = journalLines('crypto-mm-as-coinbase');
   return JSON.stringify({ logs });
 }
 const feedFile = path.resolve(process.cwd(), 'data', 'feed', 'coinbase.json');
@@ -1048,7 +1153,22 @@ loadFeed();
 setInterval(loadFeed, 1000);
 
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://local');
+  let url;
+  try { url = new URL(req.url, 'http://local'); } catch { res.writeHead(400); res.end('bad request'); return; }
+  if (!auth(req)) { res.writeHead(401, { 'Cache-Control': 'no-store' }); res.end('unauthorized'); return; }
+  if (TOKEN) {
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const origin = req.headers.origin;
+      let cross = req.headers['sec-fetch-site'] === 'cross-site';
+      if (origin) { try { cross = cross || new URL(origin).host !== req.headers.host; } catch { cross = true; } }
+      if (cross) { res.writeHead(403); res.end('forbidden'); return; }
+    }
+    if (url.searchParams.get('token') === TOKEN) {
+      res.setHeader('Set-Cookie', 'crypto_mm_status=' + TOKEN + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000');
+    }
+  }
   if (req.method === 'POST' && url.pathname === '/setup-keys') {
     let body = '';
     for await (const c of req) body += c;
@@ -1168,7 +1288,7 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   if (req.method === 'GET' && url.pathname === '/scan') {
-    const ex = String(url.searchParams.get('exchange') || '').toLowerCase();
+    const ex = String(url.searchParams.get('exchange') || 'coinbase').toLowerCase();
     const row = venueScans.get(ex) || { ranked: [], ts: 0 };
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(row));
