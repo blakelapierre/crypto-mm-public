@@ -115,6 +115,32 @@ function noteKpiSpark(bot, snap) {
   while (arr.length && now - arr[0].t > KPI_SPARK_MS) arr.shift();
   kpiSparks.set(bot, arr);
 }
+const kpiSparkFile = path.join(process.cwd(), 'data', 'web-kpi-sparks.json');
+try {
+  if (fs.existsSync(kpiSparkFile)) {
+    const saved = JSON.parse(fs.readFileSync(kpiSparkFile, 'utf8'));
+    const now = Date.now();
+    for (const [bot, rows] of Object.entries(saved || {})) {
+      if (Array.isArray(rows)) kpiSparks.set(bot, rows.filter((x) => x && Number.isFinite(x.t) && now - x.t <= KPI_SPARK_MS && x.v));
+    }
+  }
+} catch (e) { console.warn('kpi spark restore', e.message); }
+function saveKpiSparks() {
+  try {
+    fs.mkdirSync(path.dirname(kpiSparkFile), { recursive: true });
+    const tmp = kpiSparkFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(kpiSparks)), { mode: 0o600 });
+    fs.renameSync(tmp, kpiSparkFile);
+  } catch (e) { console.warn('kpi spark save', e.message); }
+}
+setInterval(saveKpiSparks, 60000).unref();
+for (const sig of ['SIGTERM', 'SIGINT']) process.once(sig, () => { saveKpiSparks(); process.exit(0); });
+
+function kpiWalletEquity(pnl) {
+  if (!pnl || pnl.lastEquity == null) return null;
+  const eq = Number(pnl.lastEquity) - (Number(pnl.pending) || 0);
+  return Number.isFinite(eq) && eq > 0 ? eq : null;
+}
 function kpiSeries(bot, key) {
   return (kpiSparks.get(bot) || []).map((x) => {
     const v = (x.v || {})[key];
@@ -317,6 +343,7 @@ function collect() {
     ...b,
     kpiSpark: {
       wallet: kpiSeries(b.bot, 'wallet'),
+      walletEquity: kpiSeries(b.bot, 'walletEquity'),
       price: kpiSeries(b.bot, 'price'),
       maker: kpiSeries(b.bot, 'maker'),
       fees: kpiSeries(b.bot, 'fees'),
@@ -457,6 +484,7 @@ tr.mid,tr.mid td{color:#79c0ff;font-weight:600}
 .hdr-stats label{color:#8b98a5;font-size:10px}
 .hdr-stats b{font-size:13px}
 .hdr-stats span{color:#8b98a5}
+.kpi span.wallet-pct,.hdr-stats span.wallet-pct{display:inline;font-size:inherit;opacity:1}
 .kpi span.ph{font-size:12px}.kpi span.pd{font-size:11px;opacity:.95}
 .kpi span.pw{font-size:10px;opacity:.85}.kpi span.pm{font-size:9px;opacity:.75}
 .kpi span.py{font-size:8px;opacity:.65}
@@ -572,16 +600,75 @@ function projectOf(b){
     bank: bankRun/hours,
   };
 }
-function projLines(q, key, sparkPts, t0, money){
+function projLines(q, key, sparkPts, t0, money, walletBot){
   const h=q[key], d=h*24, w=h*24*7, m=h*24*30, y=h*24*365;
   const show=money?fmt:fmtN;
   const pre=money?'':'$';
   const sign=function(v){return money?show(v):pre+show(v);};
-  return '<span class="ph">/h '+sign(h)+'</span>'+sparkSvg(rateSeries(sparkPts,t0,false))+
-    '<span class="pd">/d '+sign(d)+'</span>'+sparkSvg(rateSeries(sparkPts,t0,true))+
-    '<span class="pw">/7d '+sign(w)+'</span>'+
-    '<span class="pm">/30d '+sign(m)+'</span>'+
-    '<span class="py">/365d '+sign(y)+'</span>';
+  const pct=function(mult,unit){return walletBot?walletPctHtml(walletBot,h,mult,unit):'';};
+  return '<span class="ph">/h '+sign(h)+pct(1,'h')+'</span>'+sparkSvg(rateSeries(sparkPts,t0,false))+
+    '<span class="pd">/d '+sign(d)+pct(24,'d')+'</span>'+sparkSvg(rateSeries(sparkPts,t0,true))+
+    '<span class="pw">/7d '+sign(w)+pct(24*7,'7d')+'</span>'+
+    '<span class="pm">/30d '+sign(m)+pct(24*30,'30d')+'</span>'+
+    '<span class="py">/365d '+sign(y)+pct(24*365,'365d')+'</span>'+
+    (walletBot?walletPctSpark(walletBot):'');
+}
+function walletNum(v){
+  if(v==null||v==='') return null;
+  const n=Number(v);
+  return Number.isFinite(n)?n:null;
+}
+function walletPct(rate,eq){
+  const r=walletNum(rate), e=walletNum(eq);
+  if(r==null||e==null||!(e>0)) return null;
+  const v=r/e*100;
+  return Number.isFinite(v)?v:null;
+}
+function walletEquityOf(b){
+  const p=(b&&b.pnl)||{};
+  let eq=walletNum(p.lastEquity);
+  if(eq==null) eq=walletNum(b&&b.working&&b.working.equity);
+  if(eq==null||!(eq>0)) return null;
+  // Exclude transfers that have not been booked yet.
+  const adjusted=eq-(walletNum(p.pending)||0);
+  return Number.isFinite(adjusted)&&adjusted>0?adjusted:null;
+}
+function fmtWalletPct(v,unit){
+  if(v==null||!Number.isFinite(v)) return 'n/a';
+  const digits=unit==='h'?2:1;
+  const fixed=v.toFixed(digits);
+  const clean=Number(fixed)===0?(0).toFixed(digits):fixed;
+  return (Number(clean)>=0?'+':'')+clean+'%/'+unit;
+}
+function walletPctHtml(b,rate,mult,unit){
+  const p=(b&&b.pnl)||{};
+  const r=walletNum(rate);
+  const available=startMs(b)!=null&&walletNum(p.walletGain)!=null&&r!=null;
+  const v=available?walletPct(r*mult,walletEquityOf(b)):null;
+  return '<span class="wallet-pct" title="Wallet change rate as a percentage of current equity, excluding pending transfers"> ('+fmtWalletPct(v,unit)+')</span>';
+}
+function walletPctSpark(b,opt){
+  const k=(b&&b.kpiSpark)||{};
+  const points=Array.isArray(k.wallet)?k.wallet:[];
+  const equities=new Map();
+  for(const x of (Array.isArray(k.walletEquity)?k.walletEquity:[])) if(x) equities.set(x.t,x.p);
+  const current=walletEquityOf(b);
+  const p=(b&&b.pnl)||{};
+  const nowGain=walletNum(p.walletGain);
+  const start=startMs(b);
+  const series=points.map(function(x){
+    const t=x?Number(x.t):0;
+    const gain=x?walletNum(x.p):null;
+    if(!x||start==null||gain==null||!Number.isFinite(t)||t<start) return {t:Number.isFinite(t)?t:0,p:null};
+    let eq;
+    if(equities.has(x.t)&&equities.get(x.t)!=null) eq=walletNum(equities.get(x.t));
+    else if(equities.has(x.t)) eq=null;
+    else eq=(current!=null&&nowGain!=null)?current-(nowGain-gain):null;
+    const hours=Math.max((t-start)/3600000,1/60);
+    return {t:t,p:walletPct(gain/hours,eq)};
+  });
+  const svg=sparkSvg(series,null,null,opt);
+  return svg?'<div class="wallet-pct-spark"><span>wallet %/h</span>'+svg+'</div>':'';
 }
 function rateSeries(points, startedAt, daily){
   const t0=startedAt||((points&&points[0]&&points[0].t)||Date.now());
@@ -822,7 +909,7 @@ function card(b){
   const t0=startMs(b)||Date.now();
   return '<section class="card"><h2>'+esc(b.bot)+' <small>'+esc(b.exchange||'')+' '+esc(b.quote||'')+
     ' · '+sessAge(b)+'</small> <span class="age">'+age+'</span></h2><div class="kpi">'+
-    '<div><label>Wallet</label><b>'+fmt(p.walletGain)+'</b><span>'+fmtN(p.lastEquity)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet)+projLines(q,'wallet',(b.kpiSpark||{}).wallet,t0,true)+'</div>'+
+    '<div><label>Wallet</label><b>'+fmt(p.walletGain)+'</b><span>'+fmtN(p.lastEquity)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet)+projLines(q,'wallet',(b.kpiSpark||{}).wallet,t0,true,b)+'</div>'+
     '<div><label>PRICE</label><b>'+fmt(p.pricePnl)+'</b>'+sparkSvg((b.kpiSpark||{}).price)+projLines(q,'price',(b.kpiSpark||{}).price,t0,true)+'</div>'+
     '<div><label>MAKER</label><b>'+fmt(p.makerPnl)+'</b>'+sparkSvg((b.kpiSpark||{}).maker)+projLines(q,'maker',(b.kpiSpark||{}).maker,t0,true)+'</div>'+
     '<div><label>FEES</label><b>'+fmt(p.fees!=null?-p.fees:null)+'</b>'+sparkSvg((b.kpiSpark||{}).fees)+projLines({fees:q.fees!=null?-q.fees:0},'fees',(b.kpiSpark||{}).fees,t0,true)+'</div>'+
@@ -882,7 +969,7 @@ function boardHtml(rows){
     return '<section class="board-card"><h2>'+esc(b.bot)+' <small>'+esc(b.exchange||'')+' '+esc(b.quote||'')+' · '+sessAge(b)+'</small></h2>'+
       '<div class="why">'+(b.selection&&b.selection.rows||[]).map(function(r){return esc(r.symbol)+' '+esc(r.state)+': '+esc(r.why);}).join(' · ')+'</div>'+
       '<div class="hdr-stats">'+
-        '<div class="col"><label>wallet</label><b>'+fmt(wal)+'</b><span>$'+fmtN(eq)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet,null,null,{w:56,h:16})+'<span>/h '+fmt(q.wallet)+'</span><span>/d '+fmt(q.wallet*24)+'</span><span class="pw">/7d '+fmt(q.wallet*24*7)+'</span><span class="pm">/30d '+fmt(q.wallet*24*30)+'</span><span class="py">/365d '+fmt(q.wallet*24*365)+'</span></div>'+
+        '<div class="col"><label>wallet</label><b>'+fmt(wal)+'</b><span>$'+fmtN(eq)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet,null,null,{w:56,h:16})+'<span>/h '+fmt(q.wallet)+walletPctHtml(b,q.wallet,1,'h')+'</span><span>/d '+fmt(q.wallet*24)+walletPctHtml(b,q.wallet,24,'d')+'</span><span class="pw">/7d '+fmt(q.wallet*24*7)+walletPctHtml(b,q.wallet,24*7,'7d')+'</span><span class="pm">/30d '+fmt(q.wallet*24*30)+walletPctHtml(b,q.wallet,24*30,'30d')+'</span><span class="py">/365d '+fmt(q.wallet*24*365)+walletPctHtml(b,q.wallet,24*365,'365d')+'</span>'+walletPctSpark(b,{w:56,h:16})+'</div>'+
         (edge==null&&/^as-/.test(String(b.bot||''))?'':'<div class="col"><label>edge 1h</label><b>'+(edge==null?'n/a':(Number(edge)>=0?'+':'')+Number(edge).toFixed(0)+'bps')+'</b></div>')+
         '<div class="col"><label>vol</label><b>$'+fmtN(volNow)+'</b>'+sparkSvg((b.kpiSpark||{}).vol,null,null,{w:56,h:18})+'<span>/h $'+fmtN(q.vol)+'</span><span>/d $'+fmtN(q.vol*24)+'</span><span class="pw">/7d $'+fmtN(q.vol*24*7)+'</span><span class="pm">/30d $'+fmtN(q.vol*24*30)+'</span><span class="py">/365d $'+fmtN(q.vol*24*365)+'</span></div>'+
         '<div class="col"><label>buys</label><b>$'+fmtN((b.working||{}).bids)+'</b></div>'+
@@ -1337,6 +1424,7 @@ const server = http.createServer(async (req, res) => {
       const vol = (msg.markets || prev.markets || []).reduce((s, m) => s + Number(m.buyUsd || 0) + Number(m.sellUsd || 0), 0);
       noteKpiSpark(id, {
         wallet: pnl.walletGain,
+        walletEquity: kpiWalletEquity(pnl),
         price: pnl.pricePnl,
         maker: pnl.makerPnl,
         fees: pnl.fees != null ? -pnl.fees : 0,
