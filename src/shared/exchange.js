@@ -40,6 +40,17 @@ export function createExchange(cfg, orderRegistry) {
     if (book) bookCache.set(key, { at: Date.now(), book });
     return book;
   }
+  async function freshCoinbaseBook(pair) {
+    try {
+      const data = await coinbaseRequest(cfg, 'GET', '/api/v3/brokerage/best_bid_ask?product_ids=' + encodeURIComponent(pair));
+      const book = (data.pricebooks || [])[0];
+      if (book && book.bids && book.bids[0] && book.asks && book.asks[0]) {
+        const bid = parseFloat(book.bids[0].price); const ask = parseFloat(book.asks[0].price);
+        if (bid > 0 && ask > 0) return { mid: (bid + ask) / 2, bid, ask, pair, venue: 'coinbase', src: 'rest' };
+      }
+    } catch { /* fall back to cached book */ }
+    return null;
+  }
   const poRejects = new Map();
   function poKey(pair, side) { return String(pair) + '|' + String(side || '').toLowerCase(); }
   function notePostOnlyReject(pair, side) {
@@ -62,7 +73,8 @@ export function createExchange(cfg, orderRegistry) {
   async function retryPostOnly(self, pair, side, price, volume, meta, venue, inc) {
     notePostOnlyReject(pair, side);
     let fresh = null;
-    try { fresh = await self.getBook(pair, venue); } catch { /* keep the rejected price */ }
+    try { fresh = venue === 'coinbase' ? await freshCoinbaseBook(pair) : null; } catch { fresh = null; }
+    if (!fresh) { try { fresh = await self.getBook(pair, venue); } catch { /* keep the rejected price */ } }
     const retryPx = postOnlyRetryPx({
       side, original: price, freshBid: fresh && fresh.bid, freshAsk: fresh && fresh.ask, inc,
     });
@@ -365,7 +377,10 @@ export function createExchange(cfg, orderRegistry) {
       let bookSnap = null;
       if (cfg.postOnly) {
         try {
-          bookSnap = await this.getBook(pair, venue);
+          // The websocket book can be up to 120s old. On a fast drop a stale ask let a
+          // post-only buy through above the live ask (TRIA 00:00:50Z, INVALID_LIMIT_PRICE_POST_ONLY).
+          bookSnap = venue === 'coinbase' ? await freshCoinbaseBook(pair) : null;
+          if (!bookSnap) bookSnap = await this.getBook(pair, venue);
           if (bookSnap) {
             if (side.toLowerCase() === 'buy' && px >= bookSnap.ask) px = snapToIncrement(bookSnap.bid, inc);
             if (side.toLowerCase() === 'sell' && px <= bookSnap.bid) px = snapToIncrement(bookSnap.ask, inc);
@@ -423,7 +438,7 @@ export function createExchange(cfg, orderRegistry) {
               return { skipped: 'belowMin', sellable: fresh, reserved: reserved(base), error: msg };
             }
             failCtx(res.error_response || res);
-            if (cfg.postOnly && !meta._retried && /POST_ONLY|INVALID_LIMIT_PRICE/i.test(msg)) {
+            if (cfg.postOnly && !meta._retried && /POST_ONLY|INVALID_LIMIT_PRICE|post[-_ ]only/i.test(msg)) {
               const again = await retryPostOnly(this, pair, side, price, volume, meta, venue, inc);
               if (again) return again;
             }

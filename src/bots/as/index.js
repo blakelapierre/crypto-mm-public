@@ -11,8 +11,9 @@ import { creditBalance } from '../../shared/free-qty.js';
 import { fetchLivePortfolio, invalidateLiveCache } from '../../shared/portfolio.js';
 import { formatPrice, formatVolume } from '../../shared/sizing.js';
 import { postStatus, postFill, pullVenueScan } from '../../shared/status-client.js';
+import { snapshotApi } from '../../shared/api-timing.js';
 import { refreshFeeTier, feeTierSnap } from '../../shared/fee-tier.js';
-import { asQuote, realizedSigma, liqNotionalCap, halfSpread, exitBound, clampToBand, halveToward, backoffSec, feeToBps, applyEntry, entryAvg, opensRisk, touchExit, bookNotional, cashBudget, feeMul, takeBuyBudget, fitOpeningPair, notionalForCarry, holdExitPx, pnlResidual, inventoryMarkPnl, fillScore, unwindAsk, sentHalfBps, adaptiveHalf, exitLossNotional, gradualHoldExit, holdingClass, openingMinHalfBps, costFloorPx, posEffectOf, riskAllowsLoss, stepToward, roundUpReduce, rankByNetEdge, haltPhase, haltTimeoutPx, haltExitBound, widenOpenDecision, openGateWhy, unexplainedJump, dustTopupUsd, bookSlots, openClipUsd, tradableBookTarget, positionAboveMin, roundTripPadBps, roundTripFloorPx, oppositeFloorPx, edgeGate, riskExempt, roundTripNet, pairCooldownMs, churnSignal, lifetimePct, lifetimeHalt, lifeText, resetAllowed, leverageNotch, rankByExpectedEdge, cbTransferAllowed, transferUsd, pendingTrigger, haltRiskAction, bookSlotsScaled, slotClipUsd, loopClipUsd, applyBudgetHalve, coinbaseWantUsd, idleRelax, marksForPending, krakenOpeningPlan, krakenNotionalRoom, lifeTradingText, dustCanExit, cashTransferJump, drawdownPct, lossHalts, displayCapital, applyCapitalShift, openPending, settleTransfer, clearPendingState, controlResume, statusMoney, accountVsCapital, pairQuotePlan, minAboveRoom, releaseK, releaseStep, releaseQtyForBudget, releaseAllowed, releaseWorstLoss, fundedSlots, countAskCover, bidRoomShare, carryRateBps, accountCarryBps, sessionCapPct, orderWorstUsd, feeTier, mlAfter, freshBookMid, parkStepPlan, dustTopupDecision, migrateLegacyPending, neutralEquity, stopRoomBudget, anchorActive, followMidQuote, capHysteresis, exitAskPx, migrateDustArmed } from './quote.js';
+import { asQuote, realizedSigma, liqNotionalCap, halfSpread, exitBound, clampToBand, halveToward, backoffSec, feeToBps, applyEntry, entryAvg, opensRisk, touchExit, bookNotional, cashBudget, feeMul, takeBuyBudget, fitOpeningPair, notionalForCarry, holdExitPx, pnlResidual, inventoryMarkPnl, fillScore, unwindAsk, sentHalfBps, adaptiveHalf, exitLossNotional, gradualHoldExit, holdingClass, openingMinHalfBps, costFloorPx, posEffectOf, riskAllowsLoss, stepToward, roundUpReduce, rankByNetEdge, haltPhase, haltTimeoutPx, haltExitBound, widenOpenDecision, openGateWhy, unexplainedJump, dustTopupUsd, bookSlots, openClipUsd, tradableBookTarget, positionAboveMin, roundTripPadBps, roundTripFloorPx, oppositeFloorPx, edgeGate, riskExempt, roundTripNet, pairCooldownMs, churnSignal, lifetimePct, lifetimeHalt, lifeText, resetAllowed, leverageNotch, rankByExpectedEdge, cbTransferAllowed, transferUsd, pendingTrigger, haltRiskAction, bookSlotsScaled, slotClipUsd, loopClipUsd, applyBudgetHalve, coinbaseWantUsd, nameCapBidRoom, idleRelax, marksForPending, krakenOpeningPlan, krakenNotionalRoom, lifeTradingText, dustCanExit, cashTransferJump, drawdownPct, lossHalts, displayCapital, applyCapitalShift, openPending, settleTransfer, clearPendingState, controlResume, statusMoney, accountVsCapital, pairQuotePlan, minAboveRoom, releaseK, releaseStep, releaseQtyForBudget, releaseAllowed, releaseWorstLoss, fundedSlots, countAskCover, bidRoomShare, carryRateBps, accountCarryBps, sessionCapPct, orderWorstUsd, feeTier, mlAfter, freshBookMid, parkStepPlan, dustTopupDecision, migrateLegacyPending, collapseDuplicateJumpPending, recordAutoFill, autoTransferSnapshot, checkAutoTransfers, neutralEquity, stopRoomBudget, anchorActive, followMidQuote, capHysteresis, exitAskPx, migrateDustArmed } from './quote.js';
 
 loadProjectEnv(process.env.BOT_CONFIG || 'configs/as-kraken.env');
 process.env.BOT = process.env.BOT || 'as';
@@ -43,6 +44,20 @@ const BOOK_TARGET = envNum('BOOK_TARGET_FRAC', 0.9);
 const MIN_VOL = envNum('SCAN_MIN_VOL24_USD', 250000);
 const MAX_SPREAD = envNum('SCAN_MAX_SPREAD_BPS', 250) / 10000;
 const SCAN_EVAL_N = Math.max(1, envNum('SCAN_EVAL_N', 40));
+const BUY_REPRICE_BPS = Math.max(1, envNum('AS_BUY_REPRICE_BPS', 25));
+const BUY_REPRICE_MAX_BPS = Math.max(BUY_REPRICE_BPS, envNum('AS_BUY_REPRICE_MAX_BPS', 35));
+const DUST_TOPUP_BUFFER = Math.max(1, envNum('AS_DUST_TOPUP_BUFFER', 1.3));
+const RECENT_CANCEL_TTL_MS = 5 * 60 * 1000;
+function buyRepriceTol(sigma) {
+  const sigBps = Number(sigma) > 0 ? Number(sigma) * Math.sqrt(TAU) * 10000 : 0;
+  const bps = Math.min(BUY_REPRICE_MAX_BPS, Math.max(BUY_REPRICE_BPS, 0.25 * sigBps));
+  return bps / 10000;
+}
+function noteRecentCancel(state, id) {
+  if (!state || !id) return;
+  state.recentCancels = state.recentCancels || {};
+  state.recentCancels[String(id)] = Date.now();
+}
 const SCAN_TARGET_VOL = envNum('SCAN_TARGET_VOL24_USD', 1000000);
 const FEE_BPS = envNum('MAKER_FEE_BPS', VENUE === 'kraken' ? 16 : 40);
 const PROFIT_BPS = envNum('AS_PROFIT_BPS', 10);
@@ -389,10 +404,17 @@ function bookTransfer(state, rec) {
   if (state.replacedPending) console.log('TRANSFER replace pending ' + state.replacedPending);
   return true;
 }
+let openedAutoXfer = 0;
 function markPending(state, usd, source, now) {
+  const hadPending = Array.isArray(state.transferPendingQueue) ? state.transferPendingQueue.length > 0 : !!state.transferPending;
   const { state: next, opened, id } = openPending(state, usd, source, now);
   if (!opened) return false;
   assignState(state, next);
+  if (VENUE === 'coinbase') {
+    openedAutoXfer += 1;
+    state.autoXferChecks = 0;
+    if (!hadPending) state.autoXferBase = state.autoXferPrev ? state.autoXferPrev : null;
+  }
   console.log('TRANSFER detect src=' + source + ' usd=' + Number(usd).toFixed(2) + ' id=' + id);
   console.log('TRANSFER pending $' + Number(usd).toFixed(2) + ' source=' + source);
   return true;
@@ -571,6 +593,7 @@ function noteFill(state, row) {
   if (row.capture != null && Number.isFinite(Number(row.capture))) state.makerCapture = (state.makerCapture || 0) + Number(row.capture);
   state.fees = (state.fees || 0) + (row.fee || 0);
   state.fillCount = (Number(state.fillCount) || 0) + 1;
+  recordAutoFill(state, row);
   state.fillTimes = state.fillTimes || [];
   state.fillTimes.push(Date.parse(row.time) || Date.now());
   const prev = state.entry && state.entry[row.symbol];
@@ -633,6 +656,7 @@ function noteFill(state, row) {
   }
   const next = applyEntry(prev, row);
   state.entry = state.entry || {};
+  if (!(Number(next.longQty) > 1e-10) && !(Number(next.shortQty) > 1e-10) && Math.abs(Number(next.realizedMark) || 0) > 1e-12) next.closed = true;
   state.entry[row.symbol] = next;
   state.pairStats = state.pairStats || {};
   const ps = state.pairStats[row.symbol] || { fills: 0, capture: 0, fees: 0, realized: 0 };
@@ -998,6 +1022,7 @@ async function pollCoinbaseV3Balances(state) {
     state.transferSourceLogged = 'v3';
   }
   state.cbBalances = state.cbBalances || {};
+  state.v3AutoFresh = Object.keys(bals).length > 0;
   for (const [ccy, bal] of Object.entries(bals)) {
     const prev = Number(state.cbBalances[ccy]);
     state.cbBalances[ccy] = bal;
@@ -1201,10 +1226,15 @@ async function stats(row) {
   return { mid: book.mid, bid: book.bid, ask: book.ask, sigma, sigmaWarmup, range, vol: MIN_VOL, tradesPerHour };
 }
 
+let feedSparkCache = { at: 0, sparks: null };
 function feedSpark(sym) {
   try {
-    const row = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'data', 'feed', 'coinbase.json'), 'utf8'));
-    const arr = row.sparks && row.sparks[sym];
+    const now = Date.now();
+    if (!feedSparkCache.sparks || now - feedSparkCache.at > 15000) {
+      const row = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'data', 'feed', 'coinbase.json'), 'utf8'));
+      feedSparkCache = { at: now, sparks: (row && row.sparks) || {} };
+    }
+    const arr = feedSparkCache.sparks && feedSparkCache.sparks[sym];
     if (!Array.isArray(arr) || arr.length < 8) return [];
     const closes = [];
     let bucket = 0;
@@ -1297,12 +1327,87 @@ function largestSymbol(positions) {
   }
   return best;
 }
+// One-time restore of realized mark P&L lost when closed entries were deleted.
+// Replays the fill log per symbol from flat. Symbols that sold more than they bought
+// (pre-existing holdings, e.g. ALIGN/DIMO) are skipped because their basis predates the log.
+function restoreClosedRealized(state) {
+  if (state.closedRealizedRestored) return;
+  try {
+    const rows = fs.readFileSync(fillPath, 'utf8').split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+    const E = {};
+    for (const f of rows) {
+      const sym = String(f.symbol || '').toUpperCase();
+      if (!sym) continue;
+      const e = E[sym] || (E[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, realizedMark: 0, legacy: false });
+      if (String(f.side).toLowerCase() === 'sell' && Number(f.size) > e.longQty + 1e-9) e.legacy = true;
+      Object.assign(e, applyEntry(e, f));
+    }
+    state.entry = state.entry || {};
+    let restored = 0;
+    for (const [sym, e] of Object.entries(E)) {
+      if (e.legacy) continue;
+      const flat = !(e.longQty > 1e-10) && !(e.shortQty > 1e-10);
+      if (!flat || !(Math.abs(e.realizedMark) > 1e-12)) continue;
+      const cur = state.entry[sym];
+      if (cur && (Number(cur.longQty) > 1e-10 || Number(cur.shortQty) > 1e-10)) continue;
+      if (cur && Math.abs(Number(cur.realizedMark) || 0) > 1e-12) continue;
+      state.entry[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, basis: 'fill', at: Date.now(), realizedMark: e.realizedMark, closed: true };
+      restored += e.realizedMark;
+    }
+    state.closedRealizedRestored = true;
+    console.log('PNL restore closed realized $' + restored.toFixed(4));
+  } catch (e) { console.warn('PNL restore closed realized failed', e && e.message); }
+}
+
+// Recompute realized mark P&L for symbols that are flat now. A full exit whose
+// balance went to zero before the fill was recorded lost that realized amount.
+function repairClosedRealized(state) {
+  if (state.closedRealizedRepaired) return;
+  try {
+    const rows = fs.readFileSync(fillPath, 'utf8').split('\n').filter((l) => l.trim()).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean)
+      .sort((a, b) => Date.parse(a.time) - Date.parse(b.time));
+    const E = {};
+    for (const f of rows) {
+      const sym = String(f.symbol || '').toUpperCase();
+      if (!sym) continue;
+      const e = E[sym] || (E[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, realizedMark: 0, legacy: false });
+      if (String(f.side).toLowerCase() === 'sell' && Number(f.size) > e.longQty + 1e-9) e.legacy = true;
+      Object.assign(e, applyEntry(e, f));
+    }
+    state.entry = state.entry || {};
+    let delta = 0;
+    let n = 0;
+    for (const [sym, e] of Object.entries(E)) {
+      if (e.legacy) continue;
+      const flat = !(e.longQty > 1e-10) && !(e.shortQty > 1e-10);
+      if (!flat) continue;
+      const cur = state.entry[sym];
+      if (cur && (Number(cur.longQty) > 1e-10 || Number(cur.shortQty) > 1e-10)) continue;
+      const have = Number(cur && cur.realizedMark) || 0;
+      const want = Number(e.realizedMark) || 0;
+      if (Math.abs(want - have) < 1e-9) continue;
+      state.entry[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, basis: 'fill', at: Date.now(), realizedMark: want, closed: true };
+      delta += want - have;
+      n += 1;
+    }
+    state.closedRealizedRepaired = true;
+    console.log('PNL repair closed realized $' + delta.toFixed(4) + ' n=' + n);
+  } catch (e) { console.warn('PNL repair closed realized failed', e && e.message); }
+}
 function clearFlatEntry(state, positions) {
   if (!state.entry) return;
   for (const sym of Object.keys(state.entry)) {
     const pos = positions && positions[sym];
     const qty = pos ? Number(pos.long || 0) + Number(pos.short || 0) : 0;
-    if (!(qty > 0)) delete state.entry[sym];
+    if (!(qty > 0)) {
+      // Keep realized mark P&L of a closed position; dropping it made resid jump
+      // (TRIA exit 00:28Z: -0.05 -> -0.14).
+      const e = state.entry[sym];
+      if (e && Math.abs(Number(e.realizedMark) || 0) > 1e-12) {
+        state.entry[sym] = { longQty: 0, longCost: 0, longMark: 0, shortQty: 0, shortCost: 0, shortMark: 0, basis: e.basis || 'fill', at: e.at || Date.now(), realizedMark: Number(e.realizedMark) || 0, closed: true };
+      } else delete state.entry[sym];
+    }
   }
 }
 function ensureEntry(state, sym, pos, mid) {
@@ -1325,9 +1430,10 @@ function ensureEntry(state, sym, pos, mid) {
   }
   if (cur && (Number(cur.longQty) > 1e-10 || Number(cur.shortQty) > 1e-10)) return cur;
   if (!(long > 0 || short > 0) || !(mid > 0)) return cur || null;
+  const keptRealized = Number(cur && cur.realizedMark) || 0;
   cur = long >= short
-    ? { longQty: long, longCost: long * mid, longMark: long * mid, shortQty: 0, shortCost: 0, shortMark: 0, basis: 'legacy', at: Date.now(), realizedMark: 0 }
-    : { longQty: 0, longCost: 0, longMark: 0, shortQty: short, shortCost: short * mid, shortMark: short * mid, basis: 'legacy', at: Date.now(), realizedMark: 0 };
+    ? { longQty: long, longCost: long * mid, longMark: long * mid, shortQty: 0, shortCost: 0, shortMark: 0, basis: 'legacy', at: Date.now(), realizedMark: keptRealized }
+    : { longQty: 0, longCost: 0, longMark: 0, shortQty: short, shortCost: short * mid, shortMark: short * mid, basis: 'legacy', at: Date.now(), realizedMark: keptRealized };
   state.entry[sym] = cur;
   return cur;
 }
@@ -1395,6 +1501,14 @@ async function sampleBooks(rows) {
   if (out.size) bookSample = { at: now, rows: out };
   return out;
 }
+function markoutBySymbol(state, sym, key) {
+  const xs = (state.markouts || [])
+    .filter((m) => m && m.symbol === sym)
+    .map((m) => Number(m[key]))
+    .filter((n) => Number.isFinite(n));
+  if (!xs.length) return null;
+  return xs.reduce((s, n) => s + n, 0) / xs.length;
+}
 function spreadRow(state, row, bookRow) {
   const mid = bookRow.mid;
   const tickBps = mid > 0 ? ((row.quoteIncrement || 0.01) / mid) * 10000 : 0;
@@ -1402,8 +1516,21 @@ function spreadRow(state, row, bookRow) {
   if (liveBps > 0) noteSpread(state, row.symbol, liveBps);
   const hist = (state.spreads && state.spreads[row.symbol]) || [];
   const spreadBps = hist.length >= 3 ? median(hist) : liveBps;
+  let sigma = Number(bookRow.sigma || row.sigma || 0);
+  if (!(sigma > 0)) {
+    const pxH = (state.pxHist && state.pxHist[row.symbol]) || [];
+    if (pxH.length >= 8) {
+      sigma = realizedSigma(pxH.map((h) => Number(h.mid)).filter((n) => n > 0));
+    }
+  }
+  if (!(sigma > 0) && VENUE === 'coinbase') {
+    const sp = feedSpark(row.symbol);
+    if (sp.length >= 8) sigma = realizedSigma(sp);
+  }
+  const symM5 = markoutBySymbol(state, row.symbol, 'm5');
+  const adverseBps = symM5 != null && symM5 < 0 ? -symM5 : 0;
   return {
-    ...row, spreadBps, vol24: Number(bookRow.vol) || Number(row.vol24) || 0, tickBps, sigma: 0,
+    ...row, spreadBps, vol24: Number(bookRow.vol) || Number(row.vol24) || 0, tickBps, sigma, adverseBps,
     bid: bookRow.bid, ask: bookRow.ask, mid,
   };
 }
@@ -1690,9 +1817,14 @@ async function select(products, book, state) {
   const best = decision.best;
   state.bestEdge = best && best.symbol ? best.symbol + ':' + Number(best.edge).toFixed(0) + 'bp' : '';
   const dustMeasured = [];
+  const dustTickBySym = new Map();
   for (const row of dustRows) {
     const b = books.get(row.symbol);
-    if (b) dustMeasured.push(spreadRow(state, row, { ...b, vol: Math.max(Number(b.vol) || 0, MIN_VOL) }));
+    if (b) {
+      const sr = spreadRow(state, row, { ...b, vol: Math.max(Number(b.vol) || 0, MIN_VOL) });
+      dustTickBySym.set(row.symbol, sr.tickBps);
+      if (!(sr.tickBps > 10)) dustMeasured.push(sr);
+    }
   }
   const dustDecision = rankByNetEdge(dustMeasured, {
     feeBps: makerFeeBps, minEdgeBps: MIN_EDGE, minVol: 0,
@@ -1704,9 +1836,118 @@ async function select(products, book, state) {
   for (const h of held) h.hot = (rank.get(h.symbol) ?? 99) < 2;
   for (const d of state.dustWatch || []) {
     d.scan = rank.has(d.symbol) ? rank.get(d.symbol) : 999;
-    d.edgeOk = dustOk.has(d.symbol);
+    d.tickBps = dustTickBySym.has(d.symbol) ? dustTickBySym.get(d.symbol) : (d.mid > 0 ? ((d.quoteIncrement || 0.01) / d.mid) * 10000 : 0);
+    d.edgeOk = dustOk.has(d.symbol) && !(d.tickBps > 10);
   }
   return held.concat(decision.picked);
+}
+
+
+// Dashboard-only view of the book. Never feeds trading decisions.
+let dashFillCache = { at: 0, mtime: 0, bySym: {}, rows: [] };
+function dashFillStats() {
+  try {
+    const st = fs.statSync(fillPath);
+    const now = Date.now();
+    if (st.mtimeMs === dashFillCache.mtime && now - dashFillCache.at < 60000) return dashFillCache;
+    const bySym = {};
+    const rows = [];
+    for (const line of fs.readFileSync(fillPath, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      let f = null;
+      try { f = JSON.parse(line); } catch { continue; }
+      if (!f || !f.symbol) continue;
+      const sym = String(f.symbol).toUpperCase();
+      const usd = (Number(f.price) || 0) * (Number(f.size) || 0);
+      const ps = bySym[sym] || { fills: 0, buyUsd: 0, sellUsd: 0, fees: 0, capture: 0, realized: 0 };
+      ps.fills += 1;
+      if (String(f.side).toLowerCase() === 'sell') ps.sellUsd += usd; else ps.buyUsd += usd;
+      ps.fees += Number(f.fee) || 0;
+      ps.capture += Number(f.capture) || 0;
+      ps.realized += Number(f.realized) || 0;
+      bySym[sym] = ps;
+      rows.push({ ...f, notional: usd, ts: f.ts || f.time });
+      (bySym[sym].rows || (bySym[sym].rows = [])).push({ ...f, notional: usd, ts: f.ts || f.time });
+    }
+    rows.sort((a, b) => Date.parse(b.time || b.ts || 0) - Date.parse(a.time || a.ts || 0));
+    dashFillCache = { at: now, mtime: st.mtimeMs, bySym, rows: rows.slice(0, 50) };
+  } catch { /* no fills yet */ }
+  return dashFillCache;
+}
+// Edge 1h: notional-weighted 5-minute markout (bps) of fills in the last hour.
+function edge1h(state) {
+  const cut = Date.now() - 3600 * 1000;
+  let w = 0; let acc = 0; let n = 0;
+  for (const m of state.markouts || []) {
+    const t = Date.parse(m.time || 0);
+    const v = Number(m.m5);
+    if (!(t >= cut) || !Number.isFinite(v)) continue;
+    const usd = Math.abs(Number(m.price) * Number(m.size)) || 1;
+    acc += v * usd; w += usd; n += 1;
+  }
+  return { bps: w > 0 ? acc / w : null, n };
+}
+function dashboardFields(state, book, markets, info) {
+  const fills = dashFillStats();
+  // Coins that traded but are no longer quoted still count toward volume and per-market stats.
+  const present = new Set((markets || []).map((m) => String(m.symbol).toUpperCase()));
+  for (const sym of Object.keys(fills.bySym)) {
+    if (present.has(sym)) continue;
+    const pos = (book.positions && book.positions[sym]) || {};
+    markets.push({ symbol: sym, mid: Number(pos.mid) || 0, bids: 0, asks: 0, bidUsd: 0, askUsd: 0, orders: [], q: 0, halfBps: 0, closed: true });
+    present.add(sym);
+  }
+  const quote = String(cfg.quote || 'USDC').toUpperCase();
+  let bids = 0; let asks = 0;
+  for (const m of markets || []) {
+    for (const o of m.orders || []) {
+      const usd = o.usd != null ? Number(o.usd) || 0 : (Number(o.price) || 0) * (Number(o.size) || 0);
+      if (o.side === 'buy') bids += usd; else if (o.side === 'sell') asks += usd;
+    }
+    const ps = fills.bySym[String(m.symbol).toUpperCase()] || { fills: 0, buyUsd: 0, sellUsd: 0, fees: 0, capture: 0 };
+    const pos = (book.positions && book.positions[m.symbol]) || {};
+    const qty = Math.abs(Number(pos.long || 0) - Number(pos.short || 0));
+    const mid = Number(m.mid || pos.mid || 0);
+    m.invUsd = qty > 0 && mid > 0 ? qty * mid : 0;
+    m.fills = ps.fills;
+    m.buyUsd = ps.buyUsd;
+    m.sellUsd = ps.sellUsd;
+    m.fees = ps.fees;
+    m.makerPnl = ps.capture;
+    m.sparkFills = (ps.rows || []).slice(-20);
+    if (m.fee == null) m.fee = makerFeeBps;
+  }
+  let invUsd = 0; let dustUsd = 0;
+  const wallet = [];
+  const cashFree = Math.max(0, Number(book.cash) || 0);
+  const cashHold = Math.max(0, Number(book.quoteHold) || 0);
+  wallet.push({ asset: quote, amount: Number((cashFree + cashHold).toFixed(8)), mid: 1, value: cashFree + cashHold, free: cashFree, hold: cashHold });
+  if (quote === 'USDC') {
+    // USD balance is reported separately by the portfolio reader; include it if known.
+  }
+  for (const [sym, pos] of Object.entries(book.positions || {})) {
+    const q = Math.abs(Number(pos.long || 0) - Number(pos.short || 0));
+    if (!(q > 0)) continue;
+    const mid = Number(pos.mid || 0);
+    const value = mid > 0 ? q * mid : Number(pos.usd || 0);
+    const klass = holdingClass({ qty: q, mid, minNotional: Number(pos.quoteMin || 1), minSize: Number(pos.baseMin || 0) });
+    if (klass === 'dust') dustUsd += value; else invUsd += value;
+    wallet.push({ asset: sym, amount: q, mid, value, dust: klass === 'dust' });
+  }
+  let api = null;
+  try { api = snapshotApi(); } catch { api = null; }
+  return {
+    working: {
+      bids, asks, book: bids + asks,
+      cash: cashFree, cashHold, quoteBalance: cashFree + cashHold,
+      inventory: invUsd, dustUsd,
+      equity: Number(book.equity) || 0,
+      fills: Number(info.fillsN) || 0,
+    },
+    wallet,
+    fills: fills.rows,
+    api,
+  };
 }
 
 async function syncSide(row, side, target, size, mine, state, lev, reduceOnly, budget, extra) {
@@ -1717,6 +1958,7 @@ async function syncSide(row, side, target, size, mine, state, lev, reduceOnly, b
   if (!(target > 0) || !(Number(size) > 0)) {
     if (cur && extra && extra.pull) {
       console.log('CANCEL why=' + (extra.why || 'flat') + ' ' + row.symbol + ' ' + side + ' ' + cur.id);
+      noteRecentCancel(state, cur.id);
       if (LIVE) await ex.cancelOrder(cur.id, VENUE);
       if (side === 'buy') { slot.bid = null; slot.bidPx = 0; slot.bidSz = 0; } else { slot.ask = null; slot.askPx = 0; slot.askSz = 0; }
       state.orders[row.symbol] = slot;
@@ -1763,15 +2005,21 @@ async function syncSide(row, side, target, size, mine, state, lev, reduceOnly, b
     }
   }
   const livePx = cur ? Number(cur.price) || 0 : 0;
-  const refPx = prev > 0 ? prev : livePx;
-  const refSz = prev > 0 ? Number(side === 'buy' ? slot.bidSz : slot.askSz) : (cur ? Number(cur.size) || 0 : 0);
+  const liveSz = cur ? Number(cur.size) || 0 : 0;
+  const refPx = livePx > 0 ? livePx : prev;
+  const refSz = liveSz > 0 ? liveSz : (prev > 0 ? Number(side === 'buy' ? slot.bidSz : slot.askSz) : 0);
   const hyst = cur && capHysteresis({
     restingPx: livePx || refPx, targetPx: target, capBps: MAX_QUOTE_DIST,
     mid: Number(extra.mid) || 0, touch: Number(extra.touch) || 0,
   });
-  if (cur && (hyst || (refPx > 0 && Math.abs(refPx - target) / target < 0.0015 && Math.abs(refSz - Number(size)) <= Math.max(1e-8, Number(size) * 0.02)))) {
-    if (side === 'buy') { slot.bid = cur.id; slot.bidPx = target; slot.bidSz = Number(size); }
-    else { slot.ask = cur.id; slot.askPx = target; slot.askSz = Number(size); }
+  const isOpenBuy = side === 'buy' && !reduceOnly && !extra.risk && extra.why !== 'park' && extra.why !== 'release';
+  const pxTol = isOpenBuy ? buyRepriceTol(extra.sigma || 0) : 0.0015;
+  const szTol = isOpenBuy ? 0.05 : 0.02;
+  if (cur && (hyst || (refPx > 0 && Math.abs(refPx - target) / target < pxTol && Math.abs(refSz - Number(size)) <= Math.max(1e-8, Number(size) * szTol)))) {
+    const actualPx = livePx > 0 ? livePx : (refPx || target);
+    const actualSz = liveSz > 0 ? liveSz : (refSz || Number(size));
+    if (side === 'buy') { slot.bid = cur.id; slot.bidPx = actualPx; slot.bidSz = actualSz; }
+    else { slot.ask = cur.id; slot.askPx = actualPx; slot.askSz = actualSz; }
     state.orders[row.symbol] = slot;
     if (state.backoff) delete state.backoff[row.symbol];
     if (state.tooFar && state.tooFar[row.symbol] && state.tooFar[row.symbol].side === side) delete state.tooFar[row.symbol];
@@ -1783,6 +2031,7 @@ async function syncSide(row, side, target, size, mine, state, lev, reduceOnly, b
   }
   if (cur && LIVE) {
     console.log('CANCEL why=requote ' + row.symbol + ' ' + side + ' ' + cur.id);
+    noteRecentCancel(state, cur.id);
     await ex.cancelOrder(cur.id, VENUE);
     if (VENUE !== 'kraken' && side === 'sell' && Number(cur.size) > 0) creditBalance(row.symbol, cur.size);
   }
@@ -1801,6 +2050,34 @@ async function syncSide(row, side, target, size, mine, state, lev, reduceOnly, b
     if (Number(extra.positionQty) > 0) meta.positionQty = Number(extra.positionQty);
   }
   const paramsNote = VENUE === 'kraken' ? row.orderPair : row.pair;
+  if (VENUE === 'coinbase' && side === 'buy' && !reduceOnly && LIVE) {
+    // A replace credits the cancelled order's cash, but that order may have filled first
+    // (C98 23:30:36Z filled 4s before its requote cancel). Check the live free quote.
+    let liveFree = null;
+    try {
+      invalidateLiveCache();
+      const live = await fetchLivePortfolio(cfg, ex, new Map(), 'coinbase');
+      if (live && Number.isFinite(Number(live.freeQuote))) liveFree = Number(live.freeQuote);
+    } catch { liveFree = null; }
+    const need = Number(size) * Number(target) * (feeMul(makerFeeBps) || 1);
+    if (liveFree != null && need > liveFree + 1e-6) {
+      console.log('SKIP ' + row.symbol + ' live-free need=$' + need.toFixed(2) + ' free=$' + liveFree.toFixed(2) + (cur ? ' (replaced order already gone)' : ''));
+      if (side === 'buy') { slot.bid = null; slot.bidPx = 0; slot.bidSz = 0; }
+      state.orders[row.symbol] = slot;
+      if (budget) {
+        const reserve = Number(budget.reserve) || 0;
+        budget.free = Math.max(0, liveFree - reserve);
+        budget.freeRoom = budget.free;
+        budget.left = Math.min(Math.max(0, Number(budget.left) || 0), budget.free);
+      }
+      return;
+    }
+    if (liveFree != null && budget) {
+      const reserve = Number(budget.reserve) || 0;
+      budget.free = Math.min(Number(budget.free) || 0, Math.max(0, liveFree - reserve));
+      budget.freeRoom = budget.free;
+    }
+  }
   const r = await ex.limitOrder(paramsNote, side, target, size, meta, VENUE);
   if (r && r.order_id) {
     noteStepSent(state, row.symbol, extra.why, extra.releaseStep, target, false);
@@ -2360,6 +2637,7 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
   let buySz = 0; let sellSz = 0;
   let cbMiss = '';
   let keepBid = false;
+  let inSlot = false;
   const minUsd = Number(row.quoteMin || pos.quoteMin || 1);
   const lot = row.lotDecimals ?? 8;
   const frac = rail.halfSize || cut ? 0.5 : 1;
@@ -2376,23 +2654,28 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
         sellSz = formatVolume(qty, lot);
         buySz = 0;
       } else {
+        const tickOk = !(Number(row.tickBps) > 10);
         const dec = dustTopupDecision({
-          dustUsd: row.dustUsd, venueMin: minUsd, listed: row.listed !== false && !row.unlisted,
+          dustUsd: row.dustUsd, venueMin: minUsd, listed: row.listed !== false && !row.unlisted && tickOk,
+          bufferMul: DUST_TOPUP_BUFFER,
         });
         const topup = dec.usd;
         const forced = !!(budget && budget.forceTopup === row.symbol);
-        const allow = !!(budget && (budget.dustTopupOk || forced) && !dec.reason && topup > 0);
+        const allow = !!(budget && (budget.dustTopupOk || forced) && !dec.reason && topup > 0 && tickOk && !s.sigmaWarmup);
         if (addOk && allow) {
           if (s.bid > 0) bidPx = formatPrice(s.bid, row.pairDecimals ?? 8);
           if (bidPx > 0) {
             buySz = formatVolume(topup / bidPx, lot);
             row.dustTopupUsd = topup;
-            state.dustTopupTimes = state.dustTopupTimes || [];
-            state.dustTopupTimes.push(Date.now());
-            budget.dustTopupOk = state.dustTopupTimes.filter((t) => Date.now() - t < 3600 * 1000).length < 2;
             if (forced) budget.forceTopup = '';
           } else row.dustNoCash = true;
-        } else row.dustNoCash = true;
+        } else {
+          if (s.sigmaWarmup) {
+            state.dustVolSkip = state.dustVolSkip || {};
+            state.dustVolSkip[row.symbol] = Date.now() + 30 * 60 * 1000;
+          }
+          row.dustNoCash = true;
+        }
       }
     } else if (reduce && state.belowMin && state.belowMin[row.symbol]) {
       buySz = 0;
@@ -2410,7 +2693,6 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
       }
       const slots = Math.max(1, Number(budget && budget.slots) || 1);
       const openingMaxDist = blockOpenBuy && String(openBuyWhy || '').split(' ')[0] === 'max-dist';
-      let inSlot = false;
       if (openingMaxDist) {
         state.slotReleaseAt = state.slotReleaseAt || {};
         if (Date.now() - (state.slotReleaseAt[row.symbol] || 0) > 10 * 60 * 1000) {
@@ -2421,17 +2703,22 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
           const nextSlots = Math.max(1, slots - 1);
           if (nextSlots < Number(budget.slots)) {
             budget.slots = nextSlots;
-            budget.clip = loopClipUsd({ budget: Number(budget.start) || 0, slots: nextSlots, venueMin: minUsd });
+            budget.clip = loopClipUsd({ budget: Number(budget.start) || 0, slots: nextSlots, venueMin: minUsd, haircut: 0.96 });
           }
         }
       } else if (row.slotPull || (budget && (budget.slotUsed || 0) < Number(budget.slots || slots))) {
         inSlot = true;
-        if (budget) budget.slotUsed = (budget.slotUsed || 0) + 1;
       }
       const curEarly = (book.mine[row.symbol] || []).find((o) => o.side === 'buy');
       const ownN = curEarly ? Number(curEarly.price) * Number(curEarly.size) : 0;
-      keepBid = !!(curEarly && ownN > 0 && bidPx > 0 && Math.abs(Number(curEarly.price) - bidPx) / bidPx < 0.0015);
-      if (keepBid && Number(budget && budget.clip) > 0 && ownN > Number(budget.clip) * 1.02 + 1e-6) keepBid = false;
+      const openPxTol = !reduce && !rail.mode && !(Number(pos.short) > 0) ? buyRepriceTol(s.sigmaWarmup ? 0 : s.sigma) : 0.0015;
+      keepBid = !!(curEarly && ownN > 0 && bidPx > 0 && Math.abs(Number(curEarly.price) - bidPx) / bidPx < openPxTol);
+      if (keepBid && Number(budget && budget.clip) > 0) {
+        const clipNow = Number(budget.clip);
+        if (ownN > clipNow * 1.05 + 1e-6 || (ownN + 1e-6 < clipNow * 0.85 && Math.max(0, Number(budget.left) || 0) + ownN + 1e-6 >= clipNow && Math.max(0, Number(budget.free) || 0) + ownN + 1e-6 >= clipNow)) {
+          keepBid = false;
+        }
+      }
       let wantUsd = 0;
       if (!inSlot) cbMiss = 'slots';
       else if (!(q < MAX_Q)) cbMiss = 'max-q';
@@ -2454,6 +2741,24 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
         if (!budget.nameCapLogged[row.symbol]) {
           budget.nameCapLogged[row.symbol] = true;
           console.log('BOOK concentrate ' + row.symbol + ' cap=$' + nameCap.toFixed(2));
+        }
+      }
+      if (nameCap > 0) {
+        // Count inventory already held: held value + this bid must stay within the per-coin cap.
+        const heldUsd = Math.max(0, Number(pos.long) || 0) * (Number(mid) || 0);
+        const room = nameCapBidRoom({ cap: nameCap, heldUsd });
+        if (keepBid && heldUsd + ownN > nameCap + 1e-6) keepBid = false;
+        if (!keepBid && wantUsd > room + 1e-9) {
+          wantUsd = room;
+          if (room + 1e-9 < minUsd) {
+            wantUsd = 0;
+            if (!cbMiss) cbMiss = 'name-cap held=$' + heldUsd.toFixed(2) + ' cap=$' + nameCap.toFixed(2);
+          }
+          budget.nameCapLogged = budget.nameCapLogged || {};
+          if (!budget.nameCapLogged[row.symbol + ':held']) {
+            budget.nameCapLogged[row.symbol + ':held'] = true;
+            console.log('BOOK name-cap ' + row.symbol + ' held=$' + heldUsd.toFixed(2) + ' room=$' + room.toFixed(2) + ' cap=$' + nameCap.toFixed(2));
+          }
         }
       }
       if (addOk && !cbMiss && q < MAX_Q && bidPx > 0 && wantUsd > 0) buySz = formatVolume(wantUsd / bidPx, lot);
@@ -2560,7 +2865,7 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
     if (sellSz > orderminNow) sellSz = formatVolume(orderminNow, lot);
   }
   if (riskTag === 'halt-delever') {
-    const eqNow = Math.max(0, Number(book.equity || 0) - (state.transferPending && !state.transferPending.inferred ? Number(state.transferPending.usd) || 0 : 0));
+    const eqNow = Math.max(0, Number(book.equity || 0) - pendingOf(state));
     const capN = HALT_MAX_LEV * eqNow;
     if (Number(pos.long) > 0 && askPx > 0) {
       const excess = Math.max(0, Number(pos.long) * mid - capN);
@@ -2758,7 +3063,7 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
   const sellLoss = lossOk && hardLong > 0 && askPx + 1e-12 < hardLong ? Math.round((askPx / longAvg - 1) * 10000) : null;
   const buyLoss = lossOk && hardShort > 0 && bidPx - 1e-12 > hardShort ? Math.round((1 - bidPx / shortAvg) * 10000) : null;
   const sigmaBps = s.sigmaWarmup ? null : Math.round((s.sigma || 0) * 10000);
-  const quoteExtra = { halfBps: halfShown, halfSrc: plan.src, floorTxt, sigmaBps, mid };
+  const quoteExtra = { halfBps: halfShown, halfSrc: plan.src, floorTxt, sigmaBps, sigma: s.sigmaWarmup ? 0 : (s.sigma || 0), mid };
   const quiet = backoffActive(state, row.symbol) && !rail.ignoreBackoff;
   const aboveMin = positionAboveMin({
     qty: Number(pos.long) || 0, mid, minNotional: minUsd,
@@ -2776,7 +3081,14 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
     state.dustArmed = state.dustArmed || {};
     state.dustArmed[row.symbol] = true;
     if (!state.dustArmedAt[row.symbol]) state.dustArmedAt[row.symbol] = Date.now();
-    console.log('DUST topup ' + row.symbol + ' bid=$' + (buySz * bidPx).toFixed(2));
+    state.dustTopupTimes = state.dustTopupTimes || [];
+    state.dustTopupTimes.push(Date.now());
+    if (budget) budget.dustTopupOk = state.dustTopupTimes.filter((t) => Date.now() - t < 3600 * 1000).length < 2;
+    state.dustTopupLogAt = state.dustTopupLogAt || {};
+    if (Date.now() - (state.dustTopupLogAt[row.symbol] || 0) > 10 * 60 * 1000) {
+      state.dustTopupLogAt[row.symbol] = Date.now();
+      console.log('DUST topup ' + row.symbol + ' bid=$' + (buySz * bidPx).toFixed(2));
+    }
   }
   if (!(parkPlan || releasePlan) && state.dustArmed && state.dustArmed[row.symbol] && sellSz > 0 && Number(pos.long) > 0) {
     const floor = roundTripFloorPx({ entry: longAvg || mid, side: 'long', feeBps: makerFeeBps, minEdgeBps: MIN_EDGE, tick: inc });
@@ -2846,6 +3158,10 @@ async function quoteSymbol(row, book, state, clip, addOk, budget, rail) {
   const buyGate = buyWhy.split(' ')[0];
   buyJob.extra.pull = !(buySz > 0) && !keepBid && buyGate !== 'budget' && buyGate !== 'dust-budget' && buyGate !== 'budget-tight' && buyGate !== 'budget-spent' && buyGate !== 'free-cash' && buyGate !== 'slots';
   sellJob.extra.pull = !(sellSz > 0) && sellWhy.split(' ')[0] !== 'below-min';
+  const willBid = !row.dustBid && !quiet && !(focusedOut && reduce) && (keepBid || (buySz > 0 && !skipBuySend));
+  if (VENUE === 'coinbase' && budget && inSlot && willBid) {
+    budget.slotUsed = (budget.slotUsed || 0) + 1;
+  }
   if (!quiet && !(focusedOut && reduce)) {
     if (rail.defer) {
       rail.defer.sells.push(sellJob);
@@ -3075,6 +3391,12 @@ function holdInvText(state, book) {
   return parts.join(',') || '-';
 }
 function adoptOrphans(state, book) {
+  const now = Date.now();
+  if (state.recentCancels) {
+    for (const [id, at] of Object.entries(state.recentCancels)) {
+      if (now - Number(at || 0) > RECENT_CANCEL_TTL_MS) delete state.recentCancels[id];
+    }
+  }
   const tracked = new Set();
   for (const slot of Object.values(state.orders || {})) {
     if (slot && slot.bid) tracked.add(slot.bid);
@@ -3086,6 +3408,7 @@ function adoptOrphans(state, book) {
     for (const o of orders || []) {
       n += 1;
       if (!o || tracked.has(o.id)) continue;
+      if (state.recentCancels && state.recentCancels[String(o.id)]) continue;
       if (!state.orphanLogged[o.id]) {
         console.log('ORPHAN ' + o.id);
         state.orphanLogged[o.id] = true;
@@ -3141,7 +3464,10 @@ function positionNotional(book) {
   return n;
 }
 function pendingOf(state) {
-  const p = state.transferPending;
+  if (Array.isArray(state && state.transferPendingQueue)) {
+    return state.transferPendingQueue.reduce((s, p) => s + (Number(p && p.usd) || 0), 0);
+  }
+  const p = state && state.transferPending;
   if (!p) return 0;
   return Number(p.usd) || 0;
 }
@@ -3285,22 +3611,35 @@ async function main() {
       if (!(state.startEquity > 0) && book.equity > 0) state.startEquity = book.equity;
       ensureBaseline(state, book.equity);
       const now = Date.now();
+      const collapsed = collapseDuplicateJumpPending(state, 15000);
+      if (collapsed.removed) {
+        assignState(state, collapsed.state);
+        console.log('TRANSFER drop duplicate pending $' + Number(collapsed.usd).toFixed(2) + ' n=' + collapsed.removed);
+      }
       const migrated = migrateLegacyPending(state, now);
       assignState(state, migrated.state);
       if (migrated.expired) console.log('PENDING expire unexplained $' + Number(migrated.usd).toFixed(2));
       const fillsBefore = Number(state.fillCount) || 0;
       const feesBefore = Number(state.fees) || 0;
-      clearFlatEntry(state, book.positions);
+      restoreClosedRealized(state);
+      repairClosedRealized(state);
       const seedMids = {};
       for (const [sym, p] of Object.entries(book.positions || {})) if (p.mid > 0) seedMids[sym] = p.mid;
-      try { await pollFills(state, seedMids); } catch (e) { console.warn('fills', e.message); }
+      let fillsPollFailed = false;
+      try { await pollFills(state, seedMids); } catch (e) { fillsPollFailed = true; console.warn('fills', e.message); }
+      // Clear flat entries only after fills are applied. A sell can land after the
+      // balance is already zero; clearing first made that sell look like a new short
+      // and dropped the realized mark P&L of the close.
+      if (!fillsPollFailed) clearFlatEntry(state, book.positions);
       resyncEntry(state, book);
       state.transferThisLoop = 0;
       state.transferBookedLoop = false;
       state.quietForTransfer = (Number(state.fillCount) || 0) === fillsBefore && Math.abs((Number(state.fees) || 0) - feesBefore) < 0.05;
+      openedAutoXfer = 0;
+      state.v3AutoFresh = false;
       try { await pollTransfers(state, book.positions); } catch (e) { console.warn('ledgers', e.message); }
       const qCash = quoteCashOf(book);
-      if (VENUE === 'coinbase' && !state.transferPending && !state.transferThisLoop) {
+      if (VENUE === 'coinbase' && !state.transferThisLoop) {
         const jump = cashTransferJump({
           prevCash: state.prevQuoteCash, nextCash: qCash,
           fillDelta: state.quietForTransfer ? 0 : 1,
@@ -3309,6 +3648,26 @@ async function main() {
         if (jump) markPending(state, jump, 'jump', now);
       }
       if (Number(qCash) > 0 || Number(state.prevQuoteCash) > 0) state.prevQuoteCash = qCash;
+      if (VENUE === 'coinbase') {
+        const fresh = !!state.v3AutoFresh && !fillsPollFailed;
+        const v3Cash = Object.values(state.cbBalances || {}).reduce((n, v) => n + (Number(v) || 0), 0);
+        const snap = autoTransferSnapshot(state, book, state.v3AutoFresh ? v3Cash : qCash);
+        const waiting = Array.isArray(state.transferPendingQueue) ? state.transferPendingQueue.length : (state.transferPending ? 1 : 0);
+        if (waiting && openedAutoXfer <= 0) {
+          if (state.v2Denied) {
+            const checked = checkAutoTransfers(state, snap, now, { fresh, ccy: cfg.quote });
+            assignState(state, checked.state);
+            for (const rec of checked.settled) {
+              logTransfer(rec);
+              console.log('TRANSFER auto-settled ' + rec.type + ' ' + rec.usd.toFixed(6) + ' id=' + rec.id);
+            }
+          }
+        } else if (!waiting) {
+          state.autoXferBase = null;
+          state.autoXferChecks = 0;
+        }
+        if (fresh) state.autoXferPrev = snap;
+      }
       if (Number(state.prevEquity) > 0 && state.quietForTransfer && !state.transferThisLoop && !state.skipHalt) {
         const eqJump = unexplainedJump({ prev: state.prevEquity, next: book.equity, quiet: true });
         if (eqJump) console.log('EQUITY jump unexplained $' + eqJump.toFixed(2));
@@ -3499,6 +3858,7 @@ async function main() {
       dropStaleOrders(state, book);
       for (const id of state.orphanCancel || []) {
         console.log('CANCEL why=orphan ' + id);
+        noteRecentCancel(state, id);
         if (LIVE) { try { await ex.cancelOrder(id, VENUE); } catch { /* next loop */ } }
       }
       state.orphanCancel = [];
@@ -3516,7 +3876,9 @@ async function main() {
         const roomUsd = Math.max(0, (Number(state.stopDistPp) - 2) / 100) * Math.max(0, Number(state.capitalShown) || 0);
         for (const d of state.dustWatch || []) {
           if (d.unlisted || d.listed === false) continue;
-          const dec = dustTopupDecision({ dustUsd: d.dustUsd, venueMin: Number(d.quoteMin || 1), listed: true });
+          if (Number(d.tickBps) > 10) { d.dustWhy = 'tick'; continue; }
+          if (state.dustVolSkip && Number(state.dustVolSkip[d.symbol]) > now) { d.dustWhy = 'vol-warmup'; continue; }
+          const dec = dustTopupDecision({ dustUsd: d.dustUsd, venueMin: Number(d.quoteMin || 1), listed: true, bufferMul: DUST_TOPUP_BUFFER });
           if (dec.reason || !(dec.usd > 0)) { if (dec.reason) d.dustWhy = dec.reason; continue; }
           const qty = Number(d.qty) || 0;
           const midPx = qty > 0 ? Number(d.dustUsd) / qty : 0;
@@ -3538,6 +3900,7 @@ async function main() {
         if (!forced && dustAdded >= DUST_COMBINE_MAX) continue;
         const baseMin = Number(d.baseMin || d.ordermin || 0);
         const canExit = dustCanExit({ qty: d.qty, mid: d.dustUsd > 0 && d.qty > 0 ? d.dustUsd / d.qty : 0, minSize: baseMin, minNotional: Number(d.quoteMin || 1) });
+        if (!canExit && (Number(d.tickBps) > 10 || (state.dustVolSkip && Number(state.dustVolSkip[d.symbol]) > now))) continue;
         if (!canExit && !dustTopupOk && !forced) continue;
         if (!canExit && !d.edgeOk && !forced) continue;
         chosen.push(d);
@@ -3550,6 +3913,7 @@ async function main() {
         if (Number(pos.long) > 0 || Number(pos.short) > 0) continue;
         for (const o of (book.mine && book.mine[sym]) || []) {
           console.log('CANCEL why=dropped ' + sym + ' ' + o.id);
+          noteRecentCancel(state, o.id);
           if (LIVE) { try { await ex.cancelOrder(o.id, VENUE); } catch { /* next loop */ } }
         }
         delete state.orders[sym];
@@ -3614,24 +3978,33 @@ async function main() {
         });
         state.bookReserve = reserve;
         state.coverSnap = { cover: room.cover, target: room.target, parked: room.parkedUsd };
-        budgetLeft = room.budget;
+        let askCoverNow = 0;
+        for (const o of restingOrders) {
+          if (o.side !== 'sell') continue;
+          const dist = o.mid > 0 && o.px > 0 && o.touch > 0 ? Math.abs(o.px - o.touch) / o.mid * 10000 : Infinity;
+          if (dist <= MAX_QUOTE_DIST + 1e-6) askCoverNow += o.usd;
+        }
+        freeCash = Math.max(0, Number(book.cash || 0) - reserve);
+        const rawRestingBids = restingBidUsd(book.mine);
+        const totalBidSpend = Math.max(0, grossCash - reserve);
+        let fullBidBudget = Math.min(Math.max(0, room.target - askCoverNow), totalBidSpend);
         if (halve) {
-          const cap = Number(state.budgetPreHalve) > 0 ? Number(state.budgetPreHalve) * 0.5 : budgetLeft * 0.5;
-          budgetLeft = Math.min(applyBudgetHalve(budgetLeft, true), cap);
+          const cap = Number(state.budgetPreHalve) > 0 ? Number(state.budgetPreHalve) * 0.5 : fullBidBudget * 0.5;
+          fullBidBudget = Math.min(applyBudgetHalve(fullBidBudget, true), cap);
         }
         const venueMin = 1;
-        slotN = fundedSlots({ budget: budgetLeft, venueMin, names: Math.max(1, quoteNames || 1) });
+        slotN = fundedSlots({ budget: fullBidBudget, venueMin, names: Math.max(1, quoteNames || 1), haircut: 0.96 });
         state.parkedSnap = { n: parkedN, usd: parkedUsd, h: parkedH };
-        budgetStart = budgetLeft;
-        loopClip = loopClipUsd({ budget: budgetStart, slots: slotN, venueMin });
-        freeCash = Math.max(0, Number(book.cash || 0) - reserve);
+        budgetStart = fullBidBudget;
+        loopClip = loopClipUsd({ budget: budgetStart, slots: slotN, venueMin, haircut: 0.96 });
+        budgetLeft = Math.min(Math.max(0, fullBidBudget - rawRestingBids), freeCash);
         cbReserve = reserve;
         if (Math.abs(budgetStart - (state.lastBudget ?? budgetStart)) >= 1 || slotN !== state.lastSlots) {
           console.log('BOOK replan budget=$' + budgetStart.toFixed(2) + ' slots=' + slotN);
         }
         state.lastBudget = budgetStart;
         state.lastSlots = slotN;
-        console.log('BUDGET free=' + freeCash.toFixed(2) + ' held=' + heldBuys.toFixed(2) + ' reserve=' + reserve.toFixed(2) + ' → b=' + budgetStart.toFixed(2) + ' slots=' + slotN + ' clip=$' + loopClip.toFixed(2) + ' reach=$' + room.cover.toFixed(2) + ' parked=$' + room.parkedUsd.toFixed(2) + ' cover=$' + room.cover.toFixed(2) + '/$' + room.target.toFixed(2));
+        console.log('BUDGET free=' + freeCash.toFixed(2) + ' held=' + heldBuys.toFixed(2) + ' reserve=' + reserve.toFixed(2) + ' → b=' + budgetStart.toFixed(2) + ' left=' + budgetLeft.toFixed(2) + ' slots=' + slotN + ' clip=$' + loopClip.toFixed(2) + ' reach=$' + room.cover.toFixed(2) + ' parked=$' + room.parkedUsd.toFixed(2) + ' cover=$' + room.cover.toFixed(2) + '/$' + room.target.toFixed(2));
       } else state.bookReserve = 0;
       const releaseBook = fitReleaseBook(state, book, now);
       state.releasePick = releaseBook.best;
@@ -3704,7 +4077,7 @@ async function main() {
           budget.reserve = reserve;
           budget.free = free;
           budget.freeRoom = free;
-          budget.clip = loopClipUsd({ budget: start, slots: Math.max(1, Number(budget.slots) || 1), venueMin: 1 });
+          budget.clip = loopClipUsd({ budget: start, slots: Math.max(1, Number(budget.slots) || 1), venueMin: 1, haircut: 0.96 });
           budget.left = Math.min(Math.max(0, start - restingBidUsd(book.mine)), free);
           budget.shocked = false;
         }
@@ -3714,8 +4087,8 @@ async function main() {
         m.bids = slot.bid ? 1 : 0;
         m.asks = slot.ask ? 1 : 0;
         m.orders = [
-          slot.bid ? { side: 'buy', price: slot.bidPx, size: slot.bidSz, status: 'open' } : null,
-          slot.ask ? { side: 'sell', price: slot.askPx, size: slot.askSz, status: 'open' } : null,
+          slot.bid ? { side: 'buy', price: slot.bidPx, size: slot.bidSz, usd: (Number(slot.bidPx) || 0) * (Number(slot.bidSz) || 0), level: 1, status: 'open' } : null,
+          slot.ask ? { side: 'sell', price: slot.askPx, size: slot.askSz, usd: (Number(slot.askPx) || 0) * (Number(slot.askSz) || 0), level: 1, status: 'open' } : null,
         ].filter(Boolean);
       }
       const heldSyms = Object.keys(book.positions || {}).filter((s) => {
@@ -3725,6 +4098,7 @@ async function main() {
       state.symbols = [...new Set(markets.map((m) => m.symbol).concat(heldSyms))];
       const bySym = {};
       let marked = 0;
+      const countedEntry = new Set();
       let notion = 0;
       let dustUsd = 0;
       let dustN = 0;
@@ -3736,12 +4110,20 @@ async function main() {
         const pnl = inventoryMarkPnl(entry, { ...pos, mid });
         if (Math.abs(pnl) > 1e-6) bySym[sym] = pnl;
         marked += pnl;
+        countedEntry.add(sym);
         const qty = Math.abs(Number(pos.long || 0) - Number(pos.short || 0));
         const usd = qty > 0 && mid > 0 ? qty * mid : Number(pos.value || pos.usd || 0);
         notion += usd;
         const klass = holdingClass({ qty, mid, minNotional: Number(pos.quoteMin || 1), minSize: Number(pos.baseMin || 0) });
         if (klass === 'dust') { dustUsd += usd; dustN += 1; }
         else if (usd > 0) { invUsd += usd; invN += 1; }
+      }
+      for (const [sym, e] of Object.entries(state.entry || {})) {
+        if (countedEntry.has(sym) || !e) continue;
+        const pos = (book.positions || {})[sym];
+        if (pos && (Number(pos.long || 0) > 0 || Number(pos.short || 0) > 0)) continue;
+        const r = Number(e.realizedMark) || 0;
+        if (Math.abs(r) > 1e-9) { marked += r; bySym[sym] = r; }
       }
       updateMarkouts(state, mids);
       if (state.carryAccount) {
@@ -3765,10 +4147,18 @@ async function main() {
         console.log('PNL basis $' + gap.toFixed(2));
       }
       const inv = marked + (Number(state.markBasis) || 0) + (Number(state.ledgerPnl) || 0);
+      // startEquity is shifted by every booked transfer (applyCapitalShift), so only the part of
+      // state.transfers that is not already inside startEquity is subtracted again.
+      const xferInStart = Number(state.originEquity) > 0 && Number(state.startEquity) > 0
+        ? Number(state.startEquity) - Number(state.originEquity) - (Number(state.pendingShift) || 0) : 0;
+      const residTransfers = (Number(state.transfers) || 0) - xferInStart;
       const resid = pnlResidual({
         equity: book.equity - (Number(state.pendingShift) ? 0 : pendingOf(state)),
-        startEquity: state.startEquity || book.equity, transfers: state.transfers || 0,
-        netMaker, inventoryPnl: inv, fundingBorrow: state.fundingBorrow || 0, dustPnl: state.dustPnl || 0,
+        startEquity: state.startEquity || book.equity, transfers: Math.abs(residTransfers) < 1e-9 ? 0 : residTransfers,
+        netMaker, inventoryPnl: inv, fundingBorrow: state.fundingBorrow || 0,
+        // dustPnl is the change in dust value, which includes coins moving between dust and
+        // inventory (ALIGN top-up) and dust price moves already inside inv. It is not a P&L leg.
+        dustPnl: 0,
       });
       if (Math.abs(resid) > 1) {
         if (!state.residFlagSince) state.residFlagSince = now;
@@ -3805,7 +4195,9 @@ async function main() {
         const mins = (now - state.idleSince) / 60000;
         if (mins > 15 && now - (state.idleLogAt || 0) > 10 * 60 * 1000) {
           state.idleLogAt = now;
-          const why = (state.lastRejects || []).slice(0, 4).join(',') || 'no-candidate';
+          const why = markets.length > 0
+            ? 'sizing(open=$' + openNotional.toFixed(2) + '/target=$' + Number((state.coverSnap && state.coverSnap.target) || 0).toFixed(2) + ',slots=' + slotN + ',clip=$' + loopClip.toFixed(2) + ')'
+            : ((state.lastRejects || []).slice(0, 4).join(',') || 'no-candidate');
           console.log('IDLE free=$' + book.cash.toFixed(2) + ' (' + Math.round(100 * book.cash / exDustEq) + '%) for=' + mins.toFixed(0) + ' min reason=' + why);
         }
         if (mins > 60 && !(state.scanRelax && state.scanRelax.relaxed)) {
@@ -3830,15 +4222,21 @@ async function main() {
           const baseMin = Number(d.baseMin || d.ordermin || 0);
           const mid = d.qty > 0 ? d.dustUsd / d.qty : 0;
           if (dustCanExit({ qty: d.qty, mid, minSize: baseMin, minNotional: Number(d.quoteMin || 1) })) continue;
-          const topup = dustTopupUsd({ dustUsd: d.dustUsd, venueMin: Number(d.quoteMin || 1) });
+          const dec = dustTopupDecision({
+            dustUsd: d.dustUsd, venueMin: Number(d.quoteMin || 1), listed: !(d.unlisted || d.listed === false),
+            bufferMul: DUST_TOPUP_BUFFER,
+          });
           stuck.push(d);
-          console.log('DUST stuck ' + d.symbol + ' qty=' + Number(d.qty || 0) + ' usd=' + Number(d.dustUsd).toFixed(2) + ' need_topup=$' + topup.toFixed(2));
+          if (!dec.reason && !(Number(d.tickBps) > 10)) {
+            console.log('DUST stuck ' + d.symbol + ' qty=' + Number(d.qty || 0) + ' usd=' + Number(d.dustUsd).toFixed(2) + ' need_topup=$' + dec.usd.toFixed(2));
+          }
         }
         if (stuck.length) console.log('DUST stuck n=' + stuck.length + ' usd=$' + stuck.reduce((s, d) => s + Number(d.dustUsd || 0), 0).toFixed(2));
         const dustList = [];
         for (const d of state.dustWatch || []) {
           const dec = dustTopupDecision({
             dustUsd: d.dustUsd, venueMin: Number(d.quoteMin || 1), listed: !(d.unlisted || d.listed === false),
+            bufferMul: DUST_TOPUP_BUFFER,
           });
           const why = d.dustWhy || dec.reason;
           if (!why || !(d.dustUsd > 0)) continue;
@@ -3860,8 +4258,13 @@ async function main() {
       pruneState(state, book, now);
       saveState(state);
       const shownTrading = (Number(book.equity) || 0) - capShown;
+      let dash = {};
+      try { dash = dashboardFields(state, book, markets, { fillsN, capitalShown, shownTrading, inv }); }
+      catch (e) { console.warn('dashboard fields', e && e.message); }
       postStatus({
+        ...dash,
         bot: process.env.BOT, exchange: VENUE, quote: cfg.quote,
+        edgeBps: edge1h(state).bps, edgeN: edge1h(state).n,
         pnl: {
           startEquity: state.startEquity, startTime: state.startTime, lastEquity: book.equity,
           transfers: state.transfers || 0, equityAdj, makerCapture: state.makerCapture || 0,
@@ -3880,6 +4283,11 @@ async function main() {
           stopDistPp: lifeDistPp, probation: state.probation ? 1 : 0,
           carryBps: state.carryShown ? state.carryShown.bps : ROLLOVER_4H / 4,
           carrySrc: state.carryShown ? state.carryShown.src : 'venue',
+          startedAt: state.startTime,
+          otherPnl: resid,
+          makerPnl: Number(state.makerCapture) || 0,
+          walletGain: shownTrading,
+          takerFees: 0,
         },
         rails: {
           ml: book.ml, liqDistPct: LIQ_MIN * 100, sessionLossPct: sessionLoss * 100,
@@ -3892,7 +4300,7 @@ async function main() {
         bookStale: !!(state.ordersSyncedAt && now - state.ordersSyncedAt > 2 * LOOP),
         dust, markets, sessionStart: state.startTime, sessionResets: state.sessionResets || 0,
       });
-      const line = markets.map((m) => m.symbol + ' q=' + m.q.toFixed(2) + ' half=' + m.halfBps + 'bp' + (m.halfSrc ? '/' + m.halfSrc : '') + ' sig=' + (m.sigmaBps == null ? 'warmup' : m.sigmaBps + 'bp') + ' floor=' + (m.floorTxt || '-')).join(' ');
+      const line = markets.map((m) => m.symbol + ' q=' + (Number(m.q) || 0).toFixed(2) + ' half=' + m.halfBps + 'bp' + (m.halfSrc ? '/' + m.halfSrc : '') + ' sig=' + (m.sigmaBps == null ? 'warmup' : m.sigmaBps + 'bp') + ' floor=' + (m.floorTxt || '-')).join(' ');
       const ageH = ((now - (state.haltAt || state.haltSince || now)) / 3600000);
       const hLoss = state.halted ? ((Number(state.haltEquity) || 0) - haltEquityNow(book.equity, state)) : 0;
       const haltTxt = state.halted ? ' halt=' + state.halted + ' phase=' + (state.haltPhase || '-') + ' age=' + ageH.toFixed(1) + 'h haltLoss=$' + hLoss.toFixed(2) : '';
