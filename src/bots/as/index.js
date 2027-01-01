@@ -13,7 +13,7 @@ import { formatPrice, formatVolume } from '../../shared/sizing.js';
 import { postStatus, postFill, pullVenueScan } from '../../shared/status-client.js';
 import { snapshotApi } from '../../shared/api-timing.js';
 import { refreshFeeTier, feeTierSnap } from '../../shared/fee-tier.js';
-import { asQuote, realizedSigma, liqNotionalCap, halfSpread, exitBound, clampToBand, halveToward, backoffSec, feeToBps, applyEntry, entryAvg, opensRisk, touchExit, bookNotional, cashBudget, feeMul, takeBuyBudget, fitOpeningPair, notionalForCarry, holdExitPx, pnlResidual, inventoryMarkPnl, fillScore, unwindAsk, sentHalfBps, adaptiveHalf, exitLossNotional, gradualHoldExit, holdingClass, openingMinHalfBps, costFloorPx, posEffectOf, riskAllowsLoss, stepToward, roundUpReduce, rankByNetEdge, haltPhase, haltTimeoutPx, haltExitBound, widenOpenDecision, openGateWhy, unexplainedJump, dustTopupUsd, bookSlots, openClipUsd, tradableBookTarget, positionAboveMin, roundTripPadBps, roundTripFloorPx, oppositeFloorPx, edgeGate, riskExempt, roundTripNet, pairCooldownMs, churnSignal, lifetimePct, lifetimeHalt, lifeText, resetAllowed, leverageNotch, rankByExpectedEdge, cbTransferAllowed, transferUsd, pendingTrigger, haltRiskAction, bookSlotsScaled, slotClipUsd, loopClipUsd, applyBudgetHalve, coinbaseWantUsd, nameCapBidRoom, idleRelax, marksForPending, krakenOpeningPlan, krakenNotionalRoom, lifeTradingText, dustCanExit, cashTransferJump, drawdownPct, lossHalts, displayCapital, applyCapitalShift, openPending, settleTransfer, clearPendingState, controlResume, statusMoney, accountVsCapital, pairQuotePlan, minAboveRoom, releaseK, releaseStep, releaseQtyForBudget, releaseAllowed, releaseWorstLoss, fundedSlots, countAskCover, bidRoomShare, carryRateBps, accountCarryBps, sessionCapPct, orderWorstUsd, feeTier, mlAfter, freshBookMid, parkStepPlan, dustTopupDecision, migrateLegacyPending, collapseDuplicateJumpPending, neutralEquity, stopRoomBudget, anchorActive, followMidQuote, capHysteresis, exitAskPx, migrateDustArmed } from './quote.js';
+import { asQuote, realizedSigma, liqNotionalCap, halfSpread, exitBound, clampToBand, halveToward, backoffSec, feeToBps, applyEntry, entryAvg, opensRisk, touchExit, bookNotional, cashBudget, feeMul, takeBuyBudget, fitOpeningPair, notionalForCarry, holdExitPx, pnlResidual, inventoryMarkPnl, fillScore, unwindAsk, sentHalfBps, adaptiveHalf, exitLossNotional, gradualHoldExit, holdingClass, openingMinHalfBps, costFloorPx, posEffectOf, riskAllowsLoss, stepToward, roundUpReduce, rankByNetEdge, haltPhase, haltTimeoutPx, haltExitBound, widenOpenDecision, openGateWhy, unexplainedJump, dustTopupUsd, bookSlots, openClipUsd, tradableBookTarget, positionAboveMin, roundTripPadBps, roundTripFloorPx, oppositeFloorPx, edgeGate, riskExempt, roundTripNet, pairCooldownMs, churnSignal, lifetimePct, lifetimeHalt, lifeText, resetAllowed, leverageNotch, rankByExpectedEdge, cbTransferAllowed, transferUsd, pendingTrigger, haltRiskAction, bookSlotsScaled, slotClipUsd, loopClipUsd, applyBudgetHalve, coinbaseWantUsd, nameCapBidRoom, idleRelax, marksForPending, krakenOpeningPlan, krakenNotionalRoom, lifeTradingText, dustCanExit, cashTransferJump, drawdownPct, lossHalts, displayCapital, applyCapitalShift, openPending, settleTransfer, clearPendingState, controlResume, statusMoney, accountVsCapital, pairQuotePlan, minAboveRoom, releaseK, releaseStep, releaseQtyForBudget, releaseAllowed, releaseWorstLoss, fundedSlots, countAskCover, bidRoomShare, carryRateBps, accountCarryBps, sessionCapPct, orderWorstUsd, feeTier, mlAfter, freshBookMid, parkStepPlan, dustTopupDecision, migrateLegacyPending, collapseDuplicateJumpPending, recordAutoFill, autoTransferSnapshot, checkAutoTransfers, neutralEquity, stopRoomBudget, anchorActive, followMidQuote, capHysteresis, exitAskPx, migrateDustArmed } from './quote.js';
 
 loadProjectEnv(process.env.BOT_CONFIG || 'configs/as-kraken.env');
 process.env.BOT = process.env.BOT || 'as';
@@ -404,10 +404,17 @@ function bookTransfer(state, rec) {
   if (state.replacedPending) console.log('TRANSFER replace pending ' + state.replacedPending);
   return true;
 }
+let openedAutoXfer = 0;
 function markPending(state, usd, source, now) {
+  const hadPending = Array.isArray(state.transferPendingQueue) ? state.transferPendingQueue.length > 0 : !!state.transferPending;
   const { state: next, opened, id } = openPending(state, usd, source, now);
   if (!opened) return false;
   assignState(state, next);
+  if (VENUE === 'coinbase') {
+    openedAutoXfer += 1;
+    state.autoXferChecks = 0;
+    if (!hadPending) state.autoXferBase = state.autoXferPrev ? state.autoXferPrev : null;
+  }
   console.log('TRANSFER detect src=' + source + ' usd=' + Number(usd).toFixed(2) + ' id=' + id);
   console.log('TRANSFER pending $' + Number(usd).toFixed(2) + ' source=' + source);
   return true;
@@ -586,6 +593,7 @@ function noteFill(state, row) {
   if (row.capture != null && Number.isFinite(Number(row.capture))) state.makerCapture = (state.makerCapture || 0) + Number(row.capture);
   state.fees = (state.fees || 0) + (row.fee || 0);
   state.fillCount = (Number(state.fillCount) || 0) + 1;
+  recordAutoFill(state, row);
   state.fillTimes = state.fillTimes || [];
   state.fillTimes.push(Date.parse(row.time) || Date.now());
   const prev = state.entry && state.entry[row.symbol];
@@ -1014,6 +1022,7 @@ async function pollCoinbaseV3Balances(state) {
     state.transferSourceLogged = 'v3';
   }
   state.cbBalances = state.cbBalances || {};
+  state.v3AutoFresh = Object.keys(bals).length > 0;
   for (const [ccy, bal] of Object.entries(bals)) {
     const prev = Number(state.cbBalances[ccy]);
     state.cbBalances[ccy] = bal;
@@ -3580,11 +3589,14 @@ async function main() {
       clearFlatEntry(state, book.positions);
       const seedMids = {};
       for (const [sym, p] of Object.entries(book.positions || {})) if (p.mid > 0) seedMids[sym] = p.mid;
-      try { await pollFills(state, seedMids); } catch (e) { console.warn('fills', e.message); }
+      let fillsPollFailed = false;
+      try { await pollFills(state, seedMids); } catch (e) { fillsPollFailed = true; console.warn('fills', e.message); }
       resyncEntry(state, book);
       state.transferThisLoop = 0;
       state.transferBookedLoop = false;
       state.quietForTransfer = (Number(state.fillCount) || 0) === fillsBefore && Math.abs((Number(state.fees) || 0) - feesBefore) < 0.05;
+      openedAutoXfer = 0;
+      state.v3AutoFresh = false;
       try { await pollTransfers(state, book.positions); } catch (e) { console.warn('ledgers', e.message); }
       const qCash = quoteCashOf(book);
       if (VENUE === 'coinbase' && !state.transferThisLoop) {
@@ -3596,6 +3608,26 @@ async function main() {
         if (jump) markPending(state, jump, 'jump', now);
       }
       if (Number(qCash) > 0 || Number(state.prevQuoteCash) > 0) state.prevQuoteCash = qCash;
+      if (VENUE === 'coinbase') {
+        const fresh = !!state.v3AutoFresh && !fillsPollFailed;
+        const v3Cash = Object.values(state.cbBalances || {}).reduce((n, v) => n + (Number(v) || 0), 0);
+        const snap = autoTransferSnapshot(state, book, state.v3AutoFresh ? v3Cash : qCash);
+        const waiting = Array.isArray(state.transferPendingQueue) ? state.transferPendingQueue.length : (state.transferPending ? 1 : 0);
+        if (waiting && openedAutoXfer <= 0) {
+          if (state.v2Denied) {
+            const checked = checkAutoTransfers(state, snap, now, { fresh, ccy: cfg.quote });
+            assignState(state, checked.state);
+            for (const rec of checked.settled) {
+              logTransfer(rec);
+              console.log('TRANSFER auto-settled ' + rec.type + ' ' + rec.usd.toFixed(6) + ' id=' + rec.id);
+            }
+          }
+        } else if (!waiting) {
+          state.autoXferBase = null;
+          state.autoXferChecks = 0;
+        }
+        if (fresh) state.autoXferPrev = snap;
+      }
       if (Number(state.prevEquity) > 0 && state.quietForTransfer && !state.transferThisLoop && !state.skipHalt) {
         const eqJump = unexplainedJump({ prev: state.prevEquity, next: book.equity, quiet: true });
         if (eqJump) console.log('EQUITY jump unexplained $' + eqJump.toFixed(2));

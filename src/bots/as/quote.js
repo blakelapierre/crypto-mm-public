@@ -1366,6 +1366,107 @@ export function collapseDuplicateJumpPending(state, windowMs = 15000) {
   return { state: s, removed, usd };
 }
 
+
+// Auto-settle Coinbase cash transfers when the key cannot read v2 transactions.
+export function recordAutoFill(state, row) {
+  const side = String(row.side || '').toLowerCase();
+  const size = Number(row.size) || 0;
+  const price = Number(row.price) || 0;
+  const fee = Number(row.fee) || 0;
+  const sym = String(row.symbol || '').toUpperCase();
+  const feeCcy = String(row.feeCcy || '').toUpperCase();
+  const baseFee = feeCcy && feeCcy === sym ? fee / (price > 0 ? price : 1) : 0;
+  if (side !== 'buy' && side !== 'sell') return;
+  const gross = size * price;
+  state.autoFillCash = (Number(state.autoFillCash) || 0) + (side === 'buy' ? -gross : gross) - (baseFee ? 0 : fee);
+  const q = { ...(state.autoFillQty || {}) };
+  q[sym] = (Number(q[sym]) || 0) + (side === 'buy' ? size : -size) - baseFee;
+  state.autoFillQty = q;
+}
+
+export function autoTransferSnapshot(state, book, cash) {
+  const qty = {};
+  const mids = {};
+  for (const [sym, p] of Object.entries((book && book.positions) || {})) {
+    const k = String(sym).toUpperCase();
+    qty[k] = (Number(p && p.long) || 0) - (Number(p && p.short) || 0);
+    mids[k] = Number(p && p.mid) || 0;
+  }
+  return {
+    cash: Number(cash) || 0, qty, mids,
+    fillCash: Number(state.autoFillCash) || 0,
+    fillQty: { ...(state.autoFillQty || {}) },
+    transfers: Number(state.transfers) || 0,
+  };
+}
+
+export function checkAutoTransfers(state, snap, now, opts = {}) {
+  const s = { ...(state || {}) };
+  const queue = pendingQueueOf(s);
+  const needed = Math.max(3, Number(opts.checks) || 3);
+  if (!queue.length) {
+    s.autoXferBase = null;
+    s.autoXferChecks = 0;
+    return { state: s, settled: [], reason: 'none' };
+  }
+  const base = s.autoXferBase;
+  const reset = (reason) => {
+    s.autoXferChecks = 0;
+    return { state: s, settled: [], reason };
+  };
+  if (!base) return reset('no-baseline');
+  if (!snap || opts.fresh === false) return reset('stale');
+  if (queue.some((p) => String(p.source || '') !== 'jump')) return reset('not-jump');
+
+  const booked = (Number(snap.transfers) || 0) - (Number(base.transfers) || 0);
+  const fillCash = (Number(snap.fillCash) || 0) - (Number(base.fillCash) || 0);
+  const unexplained = (Number(snap.cash) || 0) - (Number(base.cash) || 0) - fillCash - booked;
+  const pending = queue.reduce((n, p) => n + (Number(p.usd) || 0), 0);
+
+  let inventoryGap = 0;
+  const syms = new Set([
+    ...Object.keys(base.qty || {}), ...Object.keys(snap.qty || {}),
+    ...Object.keys(base.fillQty || {}), ...Object.keys(snap.fillQty || {}),
+  ]);
+  for (const sym of syms) {
+    const actual = (Number((snap.qty || {})[sym]) || 0) - (Number((base.qty || {})[sym]) || 0);
+    const traded = (Number((snap.fillQty || {})[sym]) || 0) - (Number((base.fillQty || {})[sym]) || 0);
+    const gap = actual - traded;
+    if (Math.abs(gap) <= 1e-8) continue;
+    const px = Number((snap.mids || {})[sym]) || Number((base.mids || {})[sym]) || 0;
+    inventoryGap += px > 0 ? Math.abs(gap) * px : Infinity;
+  }
+  if (inventoryGap > 0.30) return reset('inventory');
+  if (Math.abs(unexplained - pending) > 0.30) return reset('cash');
+
+  s.autoXferChecks = (Number(s.autoXferChecks) || 0) + 1;
+  if (s.autoXferChecks < needed) return { state: s, settled: [], reason: 'confirming' };
+
+  const seen = { ...(s.seenLedgers || {}) };
+  const settled = [];
+  let removed = 0;
+  for (const p of queue) {
+    const id = 'auto-v3-' + String(p.id || '');
+    const usd = Number(p.usd) || 0;
+    if (!p.id || !usd || seen[id]) return reset('duplicate-id');
+    seen[id] = true;
+    removed += usd;
+    settled.push({ id, type: usd < 0 ? 'withdrawal' : 'deposit', ccy: opts.ccy || 'USDC', amount: usd, usd, source: 'v3-auto', inferred: false, time: new Date(Number(now) || Date.now()).toISOString() });
+  }
+  // The pending entries already shifted capital; booking them only moves them out of pending.
+  s.seenLedgers = seen;
+  s.transfers = (Number(s.transfers) || 0) + removed;
+  s.pendingShift = (Number(s.pendingShift) || 0) - removed;
+  if (Math.abs(s.pendingShift) < 1e-8) s.pendingShift = 0;
+  s.transferThisLoop = (Number(s.transferThisLoop) || 0) + removed;
+  s.transferBookedLoop = true;
+  s.autoXferRecent = queue.map((p) => ({ usd: Number(p.usd) || 0, at: Number(p.at || p.since) || 0 }));
+  syncPendingFields(s, []);
+  s.autoXferBase = null;
+  s.autoXferChecks = 0;
+  return { state: s, settled, reason: 'settled' };
+}
+
 export function openPending(state, usd, source, now) {
   const s = { ...(state || {}) };
   const n = Number(usd) || 0;
@@ -1373,7 +1474,8 @@ export function openPending(state, usd, source, now) {
   const queue = pendingQueueOf(s);
   const t = Number(now) || Date.now();
   if (String(source || 'jump') === 'jump') {
-    const dup = queue.some((p) => {
+    const recent = Array.isArray(s.autoXferRecent) ? s.autoXferRecent.map((p) => ({ ...p, source: 'jump' })) : [];
+    const dup = queue.concat(recent).some((p) => {
       if (String(p.source || '') !== 'jump') return false;
       const pn = Number(p.usd) || 0;
       const pt = Number(p.at || p.since) || 0;
