@@ -12,7 +12,7 @@ function extract(name){
  }
  throw new Error(name);
 }
-const names=['fmt','fmtN','sumMarkets','projectOf','projLines','walletNum','walletPct','walletEquityOf','fmtWalletPct','walletPctHtml','walletPctSpark','rateSeries','sparkDigits','sparkSvg','startMs'];
+const names=['fmt','fmtN','sumMarkets','projectOf','projLines','walletNum','walletPct','walletEquityOf','fmtWalletPct','walletPctHtml','walletCompoundOf','walletCompoundHtml','walletPctSpark','rateSeries','sparkDigits','sparkSvg','startMs'];
 const ctx=vm.createContext({Date,Map,Number,Math,Array});
 vm.runInContext(names.map(extract).join('\n'),ctx);
 const now=Date.now();

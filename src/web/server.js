@@ -485,6 +485,9 @@ tr.mid,tr.mid td{color:#79c0ff;font-weight:600}
 .hdr-stats b{font-size:13px}
 .hdr-stats span{color:#8b98a5}
 .kpi span.wallet-pct,.hdr-stats span.wallet-pct{display:inline;font-size:inherit;opacity:1}
+.wallet-compound{display:flex;flex-direction:column;gap:1px;margin-top:4px;padding-top:4px;border-top:1px solid #30363d;font-size:11px;color:#79c0ff;text-align:left;white-space:nowrap}
+.kpi .wallet-compound span,.hdr-stats .wallet-compound span{display:block;font-size:11px;color:#79c0ff;opacity:1}
+.kpi .wallet-compound span.wallet-compound-title,.hdr-stats .wallet-compound span.wallet-compound-title{font-weight:600}
 .kpi span.ph{font-size:12px}.kpi span.pd{font-size:11px;opacity:.95}
 .kpi span.pw{font-size:10px;opacity:.85}.kpi span.pm{font-size:9px;opacity:.75}
 .kpi span.py{font-size:8px;opacity:.65}
@@ -611,7 +614,7 @@ function projLines(q, key, sparkPts, t0, money, walletBot){
     '<span class="pw">/7d '+sign(w)+pct(24*7,'7d')+'</span>'+
     '<span class="pm">/30d '+sign(m)+pct(24*30,'30d')+'</span>'+
     '<span class="py">/365d '+sign(y)+pct(24*365,'365d')+'</span>'+
-    (walletBot?walletPctSpark(walletBot):'');
+    (walletBot?walletPctSpark(walletBot)+walletCompoundHtml(walletBot,h):'');
 }
 function walletNum(v){
   if(v==null||v==='') return null;
@@ -646,6 +649,48 @@ function walletPctHtml(b,rate,mult,unit){
   const available=startMs(b)!=null&&walletNum(p.walletGain)!=null&&r!=null;
   const v=available?walletPct(r*mult,walletEquityOf(b)):null;
   return '<span class="wallet-pct" title="Wallet change rate as a percentage of current equity, excluding pending transfers"> ('+fmtWalletPct(v,unit)+')</span>';
+}
+function walletCompoundOf(b,rate,mult){
+  const p=(b&&b.pnl)||{};
+  const start=startMs(b), r=walletNum(rate), eq=walletEquityOf(b);
+  if(start==null||!Number.isFinite(Number(start))||walletNum(p.walletGain)==null||r==null||eq==null) return null;
+  // Extrapolating a session under one minute old is unreliable.
+  const age=Date.now()-Number(start);
+  if(!Number.isFinite(age)||age<60000) return null;
+  const hourly=r/eq;
+  if(Number.isNaN(hourly)) return null;
+  if(hourly<=-1) return {dollars:-eq,pct:-100,eq:eq,capped:false};
+  let pct;
+  if(hourly===Infinity) pct=Infinity;
+  else pct=Math.expm1(mult*Math.log1p(hourly))*100;
+  if(Number.isNaN(pct)) return null;
+  const dollars=eq*pct/100;
+  return {dollars:dollars,pct:pct,eq:eq,capped:pct>9999};
+}
+function walletCompoundHtml(b,rate){
+  const title='Hypothetical projection from current equity excluding pending transfers, compounding the hourly wallet change rate. Not a guarantee of future results.';
+  let html='<div class="wallet-compound" title="'+title+'"><span class="wallet-compound-title">Compounded projections</span>';
+  for(const [mult,unit] of [[24,'d'],[168,'7d'],[720,'30d'],[8760,'365d']]){
+    const c=walletCompoundOf(b,rate,mult);
+    let value='n/a';
+    if(c){
+      const amount=c.capped?c.eq*99.99:c.dollars;
+      const abs=Math.abs(amount);
+      let dollars;
+      if(!Number.isFinite(abs)||abs>=1000000000){
+        dollars=(amount<0?'&lt;-':'&gt;+')+'$999,999,999';
+      }else{
+        const shown=abs<0.00005?0:abs;
+        const text=shown.toLocaleString('en-US',{minimumFractionDigits:4,maximumFractionDigits:4});
+        dollars=(c.capped?'&gt;+':(amount<0&&shown!==0?'-':'+'))+'$'+text;
+      }
+      const pct=c.pct<0&&c.pct>-0.05?0:c.pct;
+      const percent=c.capped?'&gt;+9999%/'+unit:(pct>=0?'+':'')+pct.toFixed(1)+'%/'+unit;
+      value=dollars+' ('+percent+')';
+    }
+    html+='<span class="wallet-compound-line">/'+unit+' compounded '+value+'</span>';
+  }
+  return html+'</div>';
 }
 function walletPctSpark(b,opt){
   const k=(b&&b.kpiSpark)||{};
@@ -969,7 +1014,7 @@ function boardHtml(rows){
     return '<section class="board-card"><h2>'+esc(b.bot)+' <small>'+esc(b.exchange||'')+' '+esc(b.quote||'')+' · '+sessAge(b)+'</small></h2>'+
       '<div class="why">'+(b.selection&&b.selection.rows||[]).map(function(r){return esc(r.symbol)+' '+esc(r.state)+': '+esc(r.why);}).join(' · ')+'</div>'+
       '<div class="hdr-stats">'+
-        '<div class="col"><label>wallet</label><b>'+fmt(wal)+'</b><span>$'+fmtN(eq)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet,null,null,{w:56,h:16})+'<span>/h '+fmt(q.wallet)+walletPctHtml(b,q.wallet,1,'h')+'</span><span>/d '+fmt(q.wallet*24)+walletPctHtml(b,q.wallet,24,'d')+'</span><span class="pw">/7d '+fmt(q.wallet*24*7)+walletPctHtml(b,q.wallet,24*7,'7d')+'</span><span class="pm">/30d '+fmt(q.wallet*24*30)+walletPctHtml(b,q.wallet,24*30,'30d')+'</span><span class="py">/365d '+fmt(q.wallet*24*365)+walletPctHtml(b,q.wallet,24*365,'365d')+'</span>'+walletPctSpark(b,{w:56,h:16})+'</div>'+
+        '<div class="col"><label>wallet</label><b>'+fmt(wal)+'</b><span>$'+fmtN(eq)+'</span>'+sparkSvg((b.kpiSpark||{}).wallet,null,null,{w:56,h:16})+'<span>/h '+fmt(q.wallet)+walletPctHtml(b,q.wallet,1,'h')+'</span><span>/d '+fmt(q.wallet*24)+walletPctHtml(b,q.wallet,24,'d')+'</span><span class="pw">/7d '+fmt(q.wallet*24*7)+walletPctHtml(b,q.wallet,24*7,'7d')+'</span><span class="pm">/30d '+fmt(q.wallet*24*30)+walletPctHtml(b,q.wallet,24*30,'30d')+'</span><span class="py">/365d '+fmt(q.wallet*24*365)+walletPctHtml(b,q.wallet,24*365,'365d')+'</span>'+walletPctSpark(b,{w:56,h:16})+walletCompoundHtml(b,q.wallet)+'</div>'+
         (edge==null&&/^as-/.test(String(b.bot||''))?'':'<div class="col"><label>edge 1h</label><b>'+(edge==null?'n/a':(Number(edge)>=0?'+':'')+Number(edge).toFixed(0)+'bps')+'</b></div>')+
         '<div class="col"><label>vol</label><b>$'+fmtN(volNow)+'</b>'+sparkSvg((b.kpiSpark||{}).vol,null,null,{w:56,h:18})+'<span>/h $'+fmtN(q.vol)+'</span><span>/d $'+fmtN(q.vol*24)+'</span><span class="pw">/7d $'+fmtN(q.vol*24*7)+'</span><span class="pm">/30d $'+fmtN(q.vol*24*30)+'</span><span class="py">/365d $'+fmtN(q.vol*24*365)+'</span></div>'+
         '<div class="col"><label>buys</label><b>$'+fmtN((b.working||{}).bids)+'</b></div>'+
